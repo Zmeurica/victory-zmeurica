@@ -95,21 +95,95 @@ pub(crate) fn limited_host_ram() -> bool {
     *LIMITED.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB))
 }
 
-fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
+/// `grows`: Windows enlarges the page file by itself when commit runs short
+/// ([`page_file_grows`]). Then the commit still free is not a limit while
+/// plenty of the PC's memory is free (8 GiB on, 6 to stay so).
+fn next_pressure(was: bool, physical: u64, commit: u64, grows: bool) -> bool {
+    let roomy = grows && physical >= if was { 8 * GIB } else { 6 * GIB };
     if was {
-        physical < 5 * GIB || commit < 6 * GIB
+        physical < 5 * GIB || (!roomy && commit < 6 * GIB)
     } else {
-        physical <= 3 * GIB || commit <= 4 * GIB
+        physical <= 3 * GIB || (!roomy && commit <= 4 * GIB)
     }
+}
+
+/// Whether the page file can grow beyond what it is now: one Windows sizes
+/// itself (`?:\pagefile.sys`, or sizes `0 0`, the default) or one with a
+/// largest size above its first. Read once from `PagingFiles`.
+/// `VICTORY_COMMIT_GROWS=0` or `=1` says so instead.
+///
+/// With the default page file the PC (RX 9070 XT, 32 GB) ran a whole
+/// session at 13.5 GB of memory free and 3.7 GB of commit left: Windows
+/// keeps the commit still free small and grows the file when it is asked
+/// for more, so commit alone kept the layer "pressured" the whole time and
+/// held new textures to 64 MB a frame; trees and foliage in the distance
+/// came and went while thousands waited.
+fn page_file_grows() -> bool {
+    static GROWS: OnceLock<bool> = OnceLock::new();
+    *GROWS.get_or_init(|| {
+        if let Ok(v) = std::env::var("VICTORY_COMMIT_GROWS") {
+            return v.trim() != "0";
+        }
+        let files = paging_files();
+        let grows = files.iter().any(|line| paging_file_grows(line));
+        tracing::info!(?files, grows, "page file: whether Windows may grow it (VICTORY_COMMIT_GROWS=0/1 says instead)");
+        grows
+    })
+}
+
+/// One line of `PagingFiles`: `<path> [<first MB> <largest MB>]`.
+fn paging_file_grows(line: &str) -> bool {
+    let mut parts = line.split_whitespace();
+    let Some(path) = parts.next() else { return false };
+    if path.starts_with("?:") {
+        return true;
+    }
+    let sizes: Vec<u64> = parts.filter_map(|p| p.parse().ok()).collect();
+    match sizes.as_slice() {
+        // No sizes, or 0 0: sized by the system.
+        [] | [0, 0] => true,
+        [first, largest] => largest > first,
+        _ => false,
+    }
+}
+
+/// `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management`
+/// `PagingFiles`, one string a file; none if it cannot be read.
+fn paging_files() -> Vec<String> {
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_MULTI_SZ, RegGetValueW};
+    let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let key = wide(r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management");
+    let value = wide("PagingFiles");
+    let mut buf = vec![0u16; 4096];
+    let mut bytes = (buf.len() * 2) as u32;
+    // SAFETY: a plain query into a buffer of `bytes` bytes.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_MULTI_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    if status != 0 {
+        return Vec::new();
+    }
+    buf.truncate(bytes as usize / 2);
+    String::from_utf16_lossy(&buf).split('\0').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect()
 }
 
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
 pub(crate) fn refresh() {
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
-    HEADROOM.store(physical.min(commit), Ordering::Relaxed);
+    let grows = page_file_grows();
+    // (A page file that grows: what is free of the PC's memory is the room.)
+    HEADROOM.store(if grows { physical } else { physical.min(commit) }, Ordering::Relaxed);
     let was = pressured();
-    let pressure = next_pressure(was, physical, commit);
+    let pressure = next_pressure(was, physical, commit, grows);
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
         if pressure {
@@ -179,12 +253,35 @@ mod tests {
 
     #[test]
     fn either_constraint_enters_pressure_and_both_must_recover() {
-        assert!(next_pressure(false, 12 * GIB, 4 * GIB));
-        assert!(next_pressure(false, 3 * GIB, 16 * GIB));
-        assert!(next_pressure(true, 4 * GIB, 7 * GIB));
-        assert!(next_pressure(true, 6 * GIB, 5 * GIB));
-        assert!(!next_pressure(true, 5 * GIB, 6 * GIB));
-        assert!(!next_pressure(false, 4 * GIB, 5 * GIB));
+        assert!(next_pressure(false, 12 * GIB, 4 * GIB, false));
+        assert!(next_pressure(false, 3 * GIB, 16 * GIB, false));
+        assert!(next_pressure(true, 4 * GIB, 7 * GIB, false));
+        assert!(next_pressure(true, 6 * GIB, 5 * GIB, false));
+        assert!(!next_pressure(true, 5 * GIB, 6 * GIB, false));
+        assert!(!next_pressure(false, 4 * GIB, 5 * GIB, false));
+    }
+
+    #[test]
+    fn a_page_file_that_grows_leaves_commit_out_while_memory_is_free() {
+        // The RX 9070 XT session: 13.5 GB free, 3.7 GB of commit left.
+        assert!(!next_pressure(false, 13 * GIB, 3 * GIB, true));
+        assert!(!next_pressure(true, 13 * GIB, 3 * GIB, true));
+        // Little of the PC's memory free: pressure, whatever the file does.
+        assert!(next_pressure(false, 3 * GIB, 16 * GIB, true));
+        assert!(next_pressure(false, 5 * GIB, 3 * GIB, true));
+        // Leaving pressure wants 8 GiB free before commit is left out.
+        assert!(next_pressure(true, 7 * GIB, 3 * GIB, true));
+        assert!(!next_pressure(true, 8 * GIB, 3 * GIB, true));
+    }
+
+    #[test]
+    fn page_file_lines_that_grow() {
+        assert!(paging_file_grows(r"?:\pagefile.sys"));
+        assert!(paging_file_grows(r"C:\pagefile.sys 0 0"));
+        assert!(paging_file_grows(r"C:\pagefile.sys"));
+        assert!(paging_file_grows(r"C:\pagefile.sys 16384 49152"));
+        assert!(!paging_file_grows(r"C:\pagefile.sys 16384 16384"));
+        assert!(!paging_file_grows(""));
     }
 
     #[test]
