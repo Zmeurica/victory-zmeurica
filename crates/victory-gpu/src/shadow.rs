@@ -2013,18 +2013,26 @@ pub(crate) fn wide_chunk() -> usize {
     })
 }
 
-/// [`wide_each`] for many small pieces behind a few long ones: the numbers
-/// under `single` go one at a time (the long pieces: each may be a thread's
-/// whole share), the others `chunk` at a time, and no more threads take part
-/// than there are such shares. With `chunk` 1 it is [`wide_each`].
-pub(crate) fn wide_each_from(n: usize, single: usize, chunk: usize, work: impl Fn(usize) + Send + Sync + 'static) {
+/// Calls `work(from, to)` for every claimed sub-range under `n` on the kept
+/// threads and on this one: the numbers under `single` go one at a time (the
+/// long pieces: each may be a thread's whole share), the others up to `chunk`
+/// at a time ([`claim`]), and no more threads take part than there are such
+/// shares.
+pub(crate) fn wide_chunks(
+    n: usize,
+    single: usize,
+    chunk: usize,
+    work: impl Fn(usize, usize) + Send + Sync + 'static,
+) {
     let (single, chunk) = (single.min(n), chunk.max(1));
-    if chunk == 1 {
-        return wide_each(n, work);
-    }
     let threads = (wide_threads() + 1).min(shares(n, single, chunk));
     if threads < 2 {
-        (0..n).for_each(work);
+        let mut at = 0;
+        while at < n {
+            let to = if at < single { at + 1 } else { (at + chunk).min(n) };
+            work(at, to);
+            at = to;
+        }
         return;
     }
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2034,12 +2042,24 @@ pub(crate) fn wide_each_from(n: usize, single: usize, chunk: usize, work: impl F
             let (next, work) = (next.clone(), work.clone());
             Box::new(move || {
                 while let Some((from, to)) = claim(&next, n, single, chunk) {
-                    (from..to).for_each(|i| work(i));
+                    work(from, to);
                 }
             }) as Job
         })
         .collect();
     wide(jobs);
+}
+
+/// [`wide_each`] for many small pieces behind a few long ones: the numbers
+/// under `single` go one at a time (the long pieces: each may be a thread's
+/// whole share), the others `chunk` at a time, and no more threads take part
+/// than there are such shares. With `chunk` 1 it is [`wide_each`].
+pub(crate) fn wide_each_from(n: usize, single: usize, chunk: usize, work: impl Fn(usize) + Send + Sync + 'static) {
+    let (single, chunk) = (single.min(n), chunk.max(1));
+    if chunk == 1 {
+        return wide_each(n, work);
+    }
+    wide_chunks(n, single, chunk, move |from, to| (from..to).for_each(&work));
 }
 
 /// How many shares [`claim`] cuts `n` numbers into.
@@ -4549,29 +4569,51 @@ impl Shadow {
         self.update_free(from, to)
     }
 
-    /// Whether [`Shadow::update`] of `[address, address + len)` would copy
-    /// nothing, and knows it without asking anything
-    /// (`crate::watch::nothing_new`). `false` if it would have to ask.
-    pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
+    /// Pre-checks everything needed for [`Shadow::nothing_new_in_journal`]
+    /// before taking the journal read lock ("bits first, then journal"):
+    /// returns `Ok(true)` if no copy is needed, `Ok(false)` if `update` must
+    /// run, or `Err((from, to, known))` to complete under a shared journal lock.
+    pub(crate) fn prepare_nothing_new(&self, address: usize, len: usize) -> Result<bool, (usize, usize, bool)> {
         if self.place.is_some() {
-            return true;
+            return Ok(true);
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
-            return true;
+            return Ok(true);
         }
         if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
-            return false;
+            return Ok(false);
         }
         // Around ranges shaders are writing the refresh asks gap by gap.
         if self.has_pending.load(Ordering::Acquire)
             && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
         {
-            return false;
+            return Ok(false);
         }
-        let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let same = crate::watch::nothing_new(from, to, start / PAGE, &copied, self.ranged(from, to));
+        Err((from, to, crate::watch::is_published(from, to)))
+    }
+
+    /// Completes a `nothing_new` check prepared by [`Shadow::prepare_nothing_new`]
+    /// using an already-held shared journal read lock `j`.
+    pub(crate) fn nothing_new_in_journal(
+        &self,
+        j: &crate::watch::JournalView<'_>,
+        from: usize,
+        to: usize,
+        known: bool,
+    ) -> bool {
+        debug_assert!(from >= self.start as usize && to <= (self.start + self.len) as usize && from < to);
+        // Non-blocking lock prevents any lock-order inversion with paths that
+        // hold `self.copied` across a journal read (`copy_stale -> parts_written`);
+        // returning `false` conservatively falls through to `update` after `j` drops.
+        let copied = match self.copied.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+        };
+        // (`ranged`'s own lock is only ever taken under `copied`'s.)
+        let same = j.nothing_new(from, to, known, self.start as usize / PAGE, &copied, self.ranged(from, to));
         #[cfg(feature = "diagnostics")]
         if same {
             use crate::copystat::{C, add};
@@ -4586,6 +4628,16 @@ impl Shadow {
     fn ranged(&self, from: usize, to: usize) -> u64 {
         let ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
         ranged.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0)
+    }
+
+    /// Whether [`Shadow::update`] of `[address, address + len)` would copy
+    /// nothing, and knows it without asking anything
+    /// (`crate::watch::JournalView::nothing_new`). `false` if it would have to ask.
+    pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
+        match self.prepare_nothing_new(address, len) {
+            Ok(same) => same,
+            Err((from, to, known)) => crate::watch::with_journal(|j| self.nothing_new_in_journal(j, from, to, known)),
+        }
     }
 
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no

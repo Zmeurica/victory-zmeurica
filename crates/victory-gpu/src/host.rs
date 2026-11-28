@@ -9825,30 +9825,42 @@ impl Batch {
         let mut spans = spans;
         let many = spans.len() > FEW;
         if !many {
-            let all = spans.len();
-            spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
-            FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
+            let skipped = filter_few_nothing_new(&mut spans);
+            if skipped > 0 {
+                FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
+            }
         }
-        let ahead = spans.len() > 1;
+        let ahead = spans.len() > 1 && !crate::watch::asking_kept();
         if ahead {
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
             crate::watch::ask_ahead(&ranges);
         }
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        // (The textures one to a thread; the copies as `VICTORY_WIDE_CHUNK` says.)
-        crate::shadow::wide_each_from(spans.len() + due.len(), due.len(), crate::shadow::wide_chunk(), move |i| {
-            // The textures first: they are the longer pieces.
-            let Some(i) = i.checked_sub(due.len()) else {
-                due[i].refresh();
-                return;
-            };
-            let (shadow, from, to) = &spans[i];
-            if many && shadow.nothing_new(*from, *to - *from) {
-                FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-            Self::update(shadow, *from, *to);
-        });
+        // (The textures one to a thread; large copy flushes in chunks of at
+        // least 64 to amortize one journal read lock per sub-chunk, small
+        // dirty flushes as `VICTORY_WIDE_CHUNK` says.)
+        if many {
+            let chunk = crate::shadow::wide_chunk().max(64);
+            let due_len = due.len();
+            crate::shadow::wide_chunks(spans.len() + due_len, due_len, chunk, move |from, to| {
+                // The textures first: they are the longer pieces (one per claim).
+                if from < due_len {
+                    due[from].refresh();
+                    return;
+                }
+                flush_chunk_light(&spans, from - due_len, to - due_len);
+            });
+        } else {
+            crate::shadow::wide_each_from(spans.len() + due.len(), due.len(), crate::shadow::wide_chunk(), move |i| {
+                // The textures first: they are the longer pieces.
+                let Some(i) = i.checked_sub(due.len()) else {
+                    due[i].refresh();
+                    return;
+                };
+                let (shadow, from, to) = &spans[i];
+                Self::update(shadow, *from, *to);
+            });
+        }
         if ahead {
             crate::watch::ask_ahead_done();
         }
@@ -9967,16 +9979,18 @@ impl Batch {
         // once a frame: on the threads, below.)
         const FEW: usize = 256;
         let light = crate::watch::light();
-        if light && self.refreshes.len() <= FEW {
+        let many = self.refreshes.len() > FEW;
+        if light && !many {
             let started = std::time::Instant::now();
-            let all = self.refreshes.len();
-            self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            let skipped = filter_few_nothing_new(&mut self.refreshes);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-            FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
+            if skipped > 0 {
+                FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
+            }
         }
         // One write-watch asking for the copies that lie close together,
         // not one per copy.
-        let ahead = self.refreshes.len() > 1;
+        let ahead = self.refreshes.len() > 1 && !crate::watch::asking_kept();
         if ahead {
             let started = std::time::Instant::now();
             let ranges: Vec<(usize, usize)> = self
@@ -9995,17 +10009,32 @@ impl Batch {
             let started = std::time::Instant::now();
             let before = PREPARING[0].load(Ordering::Relaxed);
             FLUSHES[3].fetch_add(self.refreshes.len() as u64, Ordering::Relaxed);
-            if light {
-                // A number to a free thread, not a job to each copy.
-                let refreshes = std::mem::take(&mut self.refreshes);
-                crate::shadow::wide_each_from(refreshes.len(), 0, crate::shadow::wide_chunk(), move |i| {
-                    let (shadow, from, to) = &refreshes[i];
-                    if refreshes.len() > FEW && shadow.nothing_new(*from, *to - *from) {
-                        FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                        return;
-                    }
+            if light && many {
+                // Large flush: claim chunks of at least 64 and amortize one
+                // shared journal read lock per <= 64 sub-chunk across workers.
+                let chunk = crate::shadow::wide_chunk().max(64);
+                let refreshes = std::sync::Arc::new(std::mem::take(&mut self.refreshes));
+                let shared = refreshes.clone();
+                crate::shadow::wide_chunks(shared.len(), 0, chunk, move |from, to| {
+                    flush_chunk_light(&shared, from, to);
+                });
+                if let Ok(mut recycled) = std::sync::Arc::try_unwrap(refreshes) {
+                    recycled.clear();
+                    self.refreshes = recycled;
+                }
+            } else if light {
+                // Small flush (<= FEW): already filtered above; only dirty
+                // entries remain, so keep `wide_chunk()` for parallelism.
+                let refreshes = std::sync::Arc::new(std::mem::take(&mut self.refreshes));
+                let shared = refreshes.clone();
+                crate::shadow::wide_each_from(shared.len(), 0, crate::shadow::wide_chunk(), move |i| {
+                    let (shadow, from, to) = &shared[i];
                     Self::update(shadow, *from, *to);
                 });
+                if let Ok(mut recycled) = std::sync::Arc::try_unwrap(refreshes) {
+                    recycled.clear();
+                    self.refreshes = recycled;
+                }
             } else {
                 let jobs: Vec<Box<dyn FnOnce() + Send>> = self
                     .refreshes
@@ -10016,6 +10045,9 @@ impl Batch {
             }
             let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
             PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
+        } else if light && many {
+            flush_chunk_light(&self.refreshes, 0, self.refreshes.len());
+            self.refreshes.clear();
         } else {
             for (shadow, from, to) in self.refreshes.drain(..) {
                 Self::update(&shadow, from, to);
@@ -10024,6 +10056,114 @@ impl Batch {
         if ahead {
             crate::watch::ask_ahead_done();
         }
+    }
+}
+
+/// Filters out refreshes in `items` (at most 256) known to be unchanged,
+/// checking `published()` bits before acquiring a single shared journal read
+/// lock ("bits first, then journal"). Returns how many entries were skipped.
+fn filter_few_nothing_new(
+    items: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+) -> u64 {
+    const MAX_FEW: usize = 256;
+    let n = items.len();
+    debug_assert!(n <= MAX_FEW);
+    if n == 0 {
+        return 0;
+    }
+    // 0 = skip (unchanged), 1 = keep (dirty), 2 = check in journal
+    let mut state = [0u8; MAX_FEW];
+    let mut range = [(0usize, 0usize, false); MAX_FEW];
+    let mut need_journal = false;
+    for i in 0..n {
+        let (shadow, from, to) = &items[i];
+        match shadow.prepare_nothing_new(*from, *to - *from) {
+            Ok(true) => state[i] = 0,
+            Ok(false) => state[i] = 1,
+            Err((cfrom, cto, known)) => {
+                state[i] = 2;
+                range[i] = (cfrom, cto, known);
+                need_journal = true;
+            }
+        }
+    }
+    if need_journal {
+        crate::watch::with_journal(|j| {
+            for i in 0..n {
+                if state[i] == 2 {
+                    let (cfrom, cto, known) = range[i];
+                    state[i] = u8::from(!items[i].0.nothing_new_in_journal(j, cfrom, cto, known));
+                }
+            }
+        });
+    }
+    let mut idx = 0usize;
+    items.retain(|_| {
+        let keep = state[idx] != 0;
+        idx += 1;
+        keep
+    });
+    (n - items.len()) as u64
+}
+
+/// Processes `refreshes[from..to]` in sub-chunks of at most 64: checks
+/// `published()` bits first, takes one shared journal read lock per sub-chunk,
+/// drops the journal lock before calling `Batch::update` on dirty entries, and
+/// flushes `FLUSHES[2]` once per sub-chunk.
+fn flush_chunk_light(
+    refreshes: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)],
+    from: usize,
+    to: usize,
+) {
+    const SUB: usize = 64;
+    let mut pos = from;
+    while pos < to {
+        let end = (pos + SUB).min(to);
+        let mut dirty = [0usize; SUB];
+        let mut dirty_len = 0usize;
+        let mut candidates = [(0usize, 0usize, 0usize, false); SUB];
+        let mut cand_len = 0usize;
+        let mut skipped = 0u64;
+
+        // Pass 1: bits first, before taking the journal read lock.
+        for idx in pos..end {
+            let (shadow, rfrom, rto) = &refreshes[idx];
+            match shadow.prepare_nothing_new(*rfrom, *rto - *rfrom) {
+                Ok(true) => skipped += 1,
+                Ok(false) => {
+                    dirty[dirty_len] = idx;
+                    dirty_len += 1;
+                }
+                Err((cfrom, cto, known)) => {
+                    candidates[cand_len] = (idx, cfrom, cto, known);
+                    cand_len += 1;
+                }
+            }
+        }
+
+        // Pass 2: one shared journal read lock for the sub-chunk, dropped
+        // before any `Batch::update`.
+        if cand_len > 0 {
+            crate::watch::with_journal(|j| {
+                for &(idx, cfrom, cto, known) in &candidates[..cand_len] {
+                    if refreshes[idx].0.nothing_new_in_journal(j, cfrom, cto, known) {
+                        skipped += 1;
+                    } else {
+                        dirty[dirty_len] = idx;
+                        dirty_len += 1;
+                    }
+                }
+            });
+        }
+
+        if skipped > 0 {
+            FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
+        }
+        for &idx in &dirty[..dirty_len] {
+            let (shadow, rfrom, rto) = &refreshes[idx];
+            Batch::update(shadow, *rfrom, *rto);
+        }
+        pos = end;
     }
 }
 
@@ -12766,8 +12906,7 @@ mod refresh_tests {
     /// behind, with every hold of pages, 1 of 40 holding all memory; none
     /// in 60 of the test alone.)
     fn one_submission() -> std::sync::MutexGuard<'static, ()> {
-        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        ONE.lock().unwrap_or_else(|e| e.into_inner())
+        crate::watch::test_asking_lock()
     }
 
     /// Prepares as a submission does: one asking for all the ranges, the
@@ -13423,6 +13562,135 @@ mod refresh_tests {
         );
         #[cfg(feature = "diagnostics")]
         println!("per frame, as `crate::watch::asks`: {:?}", crate::watch::asks().map(|n| n / FRAMES as u64));
+    }
+
+    /// Chunked `prepare_nothing_new` + `nothing_new_in_journal`,
+    /// `filter_few_nothing_new`, and `flush_chunk_light` agree with
+    /// `Shadow::nothing_new` across mixed watched, guarded, dirty,
+    /// partial-page (`ranged`), unwatched, and empty-clamped buffers.
+    #[test]
+    fn chunked_nothing_new_matches_individual() {
+        let _one = one_submission();
+        const STRIDE: usize = 3 * PAGE;
+        // 4 write-watched buffers + 4 guarded view buffers.
+        let watched = title(4 * STRIDE, false);
+        let views = title(4 * STRIDE, true);
+        // SAFETY: fresh committed test allocations of 4 * STRIDE bytes each.
+        unsafe {
+            std::ptr::write_bytes(watched as *mut u8, 0x11, 4 * STRIDE);
+            std::ptr::write_bytes(views as *mut u8, 0x22, 4 * STRIDE);
+        }
+
+        // Build diverse synthetic buffers:
+        // 0: watched clean whole-page
+        // 1: watched clean partial-page (exercises folded `ranged`)
+        // 2: watched dirty
+        // 3: watched never-updated (`watched == 0`)
+        // 4: guarded clean whole-page (`published` bits)
+        // 5: guarded clean partial-page (`published` + folded `ranged`)
+        // 6: guarded dirty
+        // 7: watched empty clamped range (`from >= to`)
+        let make = |base: usize, slot: usize| {
+            let start = base + slot * STRIDE;
+            let data = memory(STRIDE);
+            (Shadow::unbacked(start as u64, data, STRIDE as u64, false), start, data)
+        };
+        let (w_clean, w_clean_at, _) = make(watched, 0);
+        let (w_part, w_part_at, _) = make(watched, 1);
+        let (w_dirty, w_dirty_at, w_dirty_data) = make(watched, 2);
+        let (w_fresh, w_fresh_at, _) = make(watched, 3);
+        let (g_clean, g_clean_at, _) = make(views, 0);
+        let (g_part, g_part_at, _) = make(views, 1);
+        let (g_dirty, g_dirty_at, g_dirty_data) = make(views, 2);
+        let (w_empty, w_empty_at, _) = make(watched, 0);
+
+        let entries: Vec<(Arc<Shadow>, usize, usize)> = vec![
+            (w_clean.clone(), w_clean_at, w_clean_at + 2 * PAGE),
+            (w_part.clone(), w_part_at + 1234, w_part_at + 2 * PAGE + 567),
+            (w_dirty.clone(), w_dirty_at, w_dirty_at + 2 * PAGE),
+            (w_fresh.clone(), w_fresh_at, w_fresh_at + PAGE),
+            (g_clean.clone(), g_clean_at, g_clean_at + 2 * PAGE),
+            (g_part.clone(), g_part_at + 4000, g_part_at + 2 * PAGE + 123),
+            (g_dirty.clone(), g_dirty_at, g_dirty_at + 2 * PAGE),
+            (w_empty.clone(), w_empty_at + STRIDE, w_empty_at + STRIDE + 64),
+        ];
+
+        // Initial refresh of everything except `w_fresh` (index 3) so clean/partial/guarded
+        // states are established in `copied`, `ranged`, and `PUBLISHED`.
+        for (i, (shadow, from, to)) in entries.iter().enumerate() {
+            if i != 3 {
+                shadow.update(*from, *to - *from);
+            }
+        }
+        // Second pass on guarded copies so their pages are published after first guard.
+        for &i in &[4, 5, 6] {
+            let (shadow, from, to) = &entries[i];
+            shadow.update(*from, *to - *from);
+        }
+
+        // Dirty one watched buffer and one guarded buffer after initial copy.
+        // SAFETY: committed test memory owned by this test.
+        unsafe {
+            ((w_dirty_at + PAGE + 16) as *mut u32).write_volatile(0xCAFE_BABE);
+            ((g_dirty_at + PAGE + 32) as *mut u32).write_volatile(0xDEAD_BEEF);
+        }
+
+        // Stand one submission asking over all watched ranges.
+        let ask_ranges: Vec<(usize, usize)> = entries.iter().map(|&(_, from, to)| (from, to)).collect();
+        crate::watch::ask_once(&ask_ranges);
+
+        // Compare individual `Shadow::nothing_new` against chunked
+        // `prepare_nothing_new` + single `watch::with_journal`.
+        let expected: Vec<bool> = entries.iter().map(|(s, from, to)| s.nothing_new(*from, *to - *from)).collect();
+        assert_eq!(
+            expected,
+            [true, true, false, false, true, true, false, true],
+            "unexpected baseline nothing_new classification: {expected:?}"
+        );
+
+        let prepared: Vec<_> = entries.iter().map(|(s, from, to)| s.prepare_nothing_new(*from, *to - *from)).collect();
+        let batched: Vec<bool> = crate::watch::with_journal(|j| {
+            entries
+                .iter()
+                .zip(&prepared)
+                .map(|((s, _, _), prep)| match *prep {
+                    Ok(same) => same,
+                    Err((cfrom, cto, known)) => s.nothing_new_in_journal(j, cfrom, cto, known),
+                })
+                .collect()
+        });
+        assert_eq!(batched, expected, "batched journal check diverged from Shadow::nothing_new");
+
+        // Verify `filter_few_nothing_new` keeps the exact same dirty subset.
+        let mut filtered = entries.clone();
+        let skipped = super::filter_few_nothing_new(&mut filtered);
+        assert_eq!(skipped, expected.iter().filter(|&&same| same).count() as u64);
+        let kept_ptrs: Vec<usize> = filtered.iter().map(|e| Arc::as_ptr(&e.0) as usize).collect();
+        let expected_dirty_ptrs: Vec<usize> = entries
+            .iter()
+            .zip(&expected)
+            .filter(|(_, same)| !**same)
+            .map(|(e, _)| Arc::as_ptr(&e.0) as usize)
+            .collect();
+        assert_eq!(kept_ptrs, expected_dirty_ptrs);
+
+        // Verify `flush_chunk_light` across > 64 items (multi-subchunk boundary)
+        // updates both dirty buffers cleanly while skipping unchanged ones.
+        let mut many = Vec::with_capacity(140);
+        for _ in 0..17 {
+            many.extend(entries.iter().cloned());
+        }
+        many.push(entries[2].clone());
+        many.push(entries[6].clone());
+        super::flush_chunk_light(&many, 0, many.len());
+
+        // SAFETY: reading host copy memory allocated for this test.
+        let got_watched = unsafe { (w_dirty_data.add(PAGE + 16) as *const u32).read() };
+        let got_guarded = unsafe { (g_dirty_data.add(PAGE + 32) as *const u32).read() };
+        assert_eq!(got_watched, 0xCAFE_BABE, "flush_chunk_light did not update dirty watched copy");
+        assert_eq!(got_guarded, 0xDEAD_BEEF, "flush_chunk_light did not update dirty guarded copy");
+
+        crate::watch::ask_once_end();
     }
 }
 
