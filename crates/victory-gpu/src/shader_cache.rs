@@ -76,6 +76,16 @@ fn build() -> [u8; 32] {
             "VICTORY_MESH_OUTPUT_STRICT",
             "VICTORY_BVH_FENCES",
             "VICTORY_BVH_BOUNDS",
+            "VICTORY_THREAD_TICKET",
+            // Read by the translator too (fxceless/victory-fork#1504): without
+            // them a run with one of them at 0 was served the default
+            // translations a run without them had cached, and the other way round.
+            "VICTORY_WATER_TILE_SLOTS",
+            "VICTORY_WAVE_LOOP_SKIPS",
+            "VICTORY_MEMORY_NEAR",
+            "VICTORY_LDS_START",
+            // Colours and float image stores with NaN or infinity made 0.
+            "VICTORY_NAN_SCRUB",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
@@ -92,6 +102,16 @@ fn build() -> [u8; 32] {
                 "VICTORY_EARLY_DEPTH=1: pixel programs whose console code tests depth before them get the host's early depth-stencil test"
             );
             bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=1");
+            bytes.push(0);
+        }
+        // So is the guided node test of the programs that walk the title's
+        // ray-tracing structures (`VICTORY_RAY_GUIDE=1`), likewise only
+        // while it is on.
+        if victory_shader::emit::ray_guide() {
+            tracing::info!(
+                "VICTORY_RAY_GUIDE=1: programs that walk the title's ray-tracing structures ask the host's ray-tracing hardware for their candidates"
+            );
+            bytes.extend_from_slice(b"VICTORY_RAY_GUIDE=1");
             bytes.push(0);
         }
         // And which clean-up passes ran over the translated code.

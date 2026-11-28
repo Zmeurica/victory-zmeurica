@@ -128,6 +128,10 @@ enum Command {
         /// (What the processes it starts are given.)
         #[arg(long, hide = true)]
         these: Option<String>,
+        /// The options `play` will be started with (`--series-s`, `--set
+        /// NAME=VALUE`, ...): the pipelines are made with its settings.
+        #[command(flatten)]
+        play: play::Play,
     },
     /// Play: the title with this fork's settings, as a start with no
     /// command at all does (a double click on the program beside the
@@ -267,7 +271,13 @@ fn main() -> Result<()> {
         }
         Command::Shaders { paths, jobs } => translate::precompile(paths, jobs),
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
+        Command::Warm { jobs, limit, again, used, these, play } => {
+            // The processes it starts inherit the settings the first one put in.
+            if these.is_none() {
+                play::settings_into_env(&play)?;
+            }
+            warm::run(jobs, limit, again, used, these)
+        }
         #[cfg(windows)]
         Command::Play(_) => unreachable!("handled above"),
         #[cfg(windows)]

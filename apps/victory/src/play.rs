@@ -67,12 +67,28 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_SPANS_QUICK", "1"),
     ("VICTORY_SYNC_FINE", "1"),
     ("VICTORY_HEAP_SYNC_AT_SUBMIT", "1"),
+    // THE RAY-TRACING BUILD (branch `raytracing`): the title's own ray tracing runs (its structure builder
+    // and ray programs). The light estimate below switches itself off while it does (ambient.rs).
+    ("VICTORY_BVH_BUILDER", "1"),
+    // A draw that finds no free dynamic descriptor slot waits for the next landing without the
+    // submission lock (host.rs `wait_for_slots`). With ray tracing on, at 9,000 to 12,000 draws a
+    // frame, the submitting thread stood about 48 ms a frame at that lock; about 13 ms with it off.
+    ("VICTORY_DYNAMIC_WAIT", "1"),
+    // The water's tiled light runs (it is left out on 32-lane hosts otherwise, make.rs).
+    ("VICTORY_WATER_LIGHT", "1"),
+    // Texture pieces are placed as before (first block that fits), not fullest block first: that
+    // would change how often an empty block is given back to the card, which has not been counted
+    // yet. The gate (no new block past the line) is on either way.
+    ("VICTORY_POOL_FULLEST", "0"),
     // Light without the title's ray tracing
     ("VICTORY_AMBIENT", "0.8"),
     ("VICTORY_AMBIENT_AIR", "1.5"),
     ("VICTORY_AMBIENT_SPECULAR", "1"),
     // Pixel programs keep the console's early depth test
     ("VICTORY_EARLY_DEPTH", "1"),
+    // A colour or float image store that is NaN or infinite is written as 0: one bad value spread
+    // through the title's blur, bloom and temporal upscaler into huge black or white patches.
+    ("VICTORY_NAN_SCRUB", "1"),
     // Left out: the decal heap's defragmentation and the heat-haze pass
     ("VICTORY_LEAVE_OUT", "02384a60fda6f2d0,731a39171b568298"),
     // Pipelines the title makes are written down, for `victory warm`
@@ -392,6 +408,39 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         }
     }
     Ok(Ready { exe, series_s })
+}
+
+/// Puts the settings a `play` with the same options would start with into
+/// the environment, for `victory warm`: several of them are part of the
+/// translation (`VICTORY_EARLY_DEPTH` and the others the shader cache keys
+/// on), so pipelines made without them were not the ones the title then
+/// asked for, and the driver compiled them again while it played.
+pub(crate) fn settings_into_env(o: &Play) -> Result<()> {
+    let program = std::env::current_exe().context("this program's own path")?;
+    let here = program.parent().map(Path::to_path_buf).unwrap_or_default();
+    let menu_file = home()?.join("victory-settings.txt");
+    let menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
+    let streamline = streamline_dir(&here);
+    let (s, series_s) = settings(o, &menu, streamline.as_deref());
+    let leftover: Vec<String> = std::env::vars_os()
+        .filter_map(|(k, _)| k.into_string().ok())
+        .filter(|k| k.starts_with("VICTORY_") && !KEPT.contains(&k.as_str()))
+        .collect();
+    // SAFETY: the first thing this process does: no other thread of ours runs yet.
+    unsafe {
+        for k in leftover {
+            std::env::remove_var(k);
+        }
+        for (k, v) in s.iter().filter(|(k, _)| !k.starts_with("VICTORY_MENU_")) {
+            std::env::set_var(k, v);
+        }
+    }
+    println!(
+        "Making the pipelines with the settings of `play` ({}{}).",
+        if series_s { "Series S" } else { "Series X" },
+        if o.more.is_empty() { String::new() } else { format!(", {}", o.more.join(" ")) }
+    );
+    Ok(())
 }
 
 /// After a start that went wrong in a window of its own (a double click):

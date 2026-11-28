@@ -77,3 +77,13 @@ debug = "line-tables-only"
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"
+
+# The speed build: `cargo build --profile fast -p victory` (target\fast\victory.exe).
+# Whole-program optimisation and one code-generation unit let the compiler inline across
+# this workspace's crates (the GPU, loader and shader crates call each other all the time).
+# No diagnostics feature: the counters and captures are left out of the code. Slower to
+# build (several minutes more) and the same behaviour; nothing here changes what is drawn.
+[profile.fast]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
