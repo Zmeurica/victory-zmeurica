@@ -387,6 +387,13 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         }
     }
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
+    // Series S without DLSS: the title's own TAA in place of its FSR4 network (run.rs,
+    // VIctory-NVIDIA PR #1299). On an RX 9070 XT the translated FSR4 left hair, beards and
+    // foliage as noise and ghosted; the TAA did neither as much, and ran 12.0 -> 13.9 fps at
+    // the same draws. `--set VICTORY_RENDERER_TEMPORAL=0`: FSR4 as before.
+    if series_s && !dlss_on {
+        set("VICTORY_RENDERER_TEMPORAL", "1");
+    }
     set("VICTORY_FRAME_INTERVAL_US", &(1_000_000.0 / f64::from(fps)).round().to_string());
     for (k, v) in menu.iter().filter(|(k, _)| !k.starts_with("VICTORY_MENU_")) {
         if v.is_empty() {
