@@ -412,6 +412,45 @@ fn ram_idle_for(avail_phys: Option<u64>, keep: bool) -> u64 {
     }
 }
 
+/// The card's budget as the layer weighs it: the highest the system said in
+/// the last [`budget_hold_ms`], a lower one only once it has held that long.
+///
+/// On an RX 9070 XT (driver of November 2026, 16 GB) the system's answer
+/// went from 15,419 MB to about 13,150 MB and back 145 times in one ten
+/// minute session, often both ways within one frame. Taken as it came, the
+/// texture line fell with every low answer to some 12,400 MB, no new block
+/// was made, thousands of textures waited, and trees and foliage in the
+/// distance came and went. A budget that really falls stays down, and is
+/// taken after the hold.
+fn held_budget(budget: u64) -> u64 {
+    static HIGH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static SINCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let hold = budget_hold_ms();
+    if hold == 0 {
+        return budget;
+    }
+    let now = coarse_ms();
+    let high = HIGH.load(Ordering::Relaxed);
+    if budget >= high {
+        HIGH.store(budget, Ordering::Relaxed);
+        SINCE.store(now, Ordering::Relaxed);
+        return budget;
+    }
+    if now.saturating_sub(SINCE.load(Ordering::Relaxed)) <= hold {
+        return high;
+    }
+    // Low for the whole hold: the budget fell.
+    HIGH.store(budget, Ordering::Relaxed);
+    SINCE.store(now, Ordering::Relaxed);
+    budget
+}
+
+/// `VICTORY_BUDGET_HOLD_MS` (2000 unless set; 0: every answer as it comes).
+fn budget_hold_ms() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| std::env::var("VICTORY_BUDGET_HOLD_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2000))
+}
+
 /// How many references are held on a host object (its COM count): ours
 /// all, since the host's views and commands hold none. A buffer or texture
 /// with one is held by its owner alone: no descriptor slot keeps it
@@ -11267,8 +11306,9 @@ impl Host {
             );
             self.log_video_memory("right after that change");
         }
+        let held = held_budget(own.Budget);
         // (`VICTORY_VRAM_BUDGET_MB`: no more than that is taken as the budget)
-        let budget = vram_budget_cap().map_or(own.Budget, |cap| own.Budget.min(cap));
+        let budget = vram_budget_cap().map_or(held, |cap| held.min(cap));
         Some([budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
     }
 

@@ -97,9 +97,11 @@ pub(crate) fn limited_host_ram() -> bool {
 
 /// `grows`: Windows enlarges the page file by itself when commit runs short
 /// ([`page_file_grows`]). Then the commit still free is not a limit while
-/// plenty of the PC's memory is free (8 GiB on, 6 to stay so).
+/// enough of the PC's memory is free: 5 GiB not to enter, 6 GiB to leave.
+/// (At 8 GiB to leave, a session that entered at world load with 5.9 GB
+/// free and 946 MB of commit, while Windows grew the file, never left.)
 fn next_pressure(was: bool, physical: u64, commit: u64, grows: bool) -> bool {
-    let roomy = grows && physical >= if was { 8 * GIB } else { 6 * GIB };
+    let roomy = grows && physical >= if was { 6 * GIB } else { 5 * GIB };
     if was {
         physical < 5 * GIB || (!roomy && commit < 6 * GIB)
     } else {
@@ -268,10 +270,12 @@ mod tests {
         assert!(!next_pressure(true, 13 * GIB, 3 * GIB, true));
         // Little of the PC's memory free: pressure, whatever the file does.
         assert!(next_pressure(false, 3 * GIB, 16 * GIB, true));
-        assert!(next_pressure(false, 5 * GIB, 3 * GIB, true));
-        // Leaving pressure wants 8 GiB free before commit is left out.
-        assert!(next_pressure(true, 7 * GIB, 3 * GIB, true));
-        assert!(!next_pressure(true, 8 * GIB, 3 * GIB, true));
+        assert!(next_pressure(false, 4 * GIB, 3 * GIB, true));
+        // World load: 5.9 GB free, 946 MB of commit, the file growing.
+        assert!(!next_pressure(false, 5 * GIB + 900 * MIB, 946 * MIB, true));
+        // Leaving pressure wants 6 GiB free before commit is left out.
+        assert!(next_pressure(true, 5 * GIB + 900 * MIB, 3 * GIB, true));
+        assert!(!next_pressure(true, 6 * GIB, 3 * GIB, true));
     }
 
     #[test]
