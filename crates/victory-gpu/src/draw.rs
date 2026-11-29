@@ -5356,12 +5356,15 @@ impl State {
             }
             let _make = TblSpent(5, 7, group_began);
             TBL_SPLIT[6].fetch_add(u64::from(n), Ordering::Relaxed);
+            let allocating = std::time::Instant::now();
             let Some(first) = host.dynamic(n).or_else(|| crate::host::wait_for_slots(|| host.dynamic(n))) else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
                 made.push((slot, u32::MAX));
                 continue;
             };
+            TBL_SPLIT[12].fetch_add(allocating.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            let booking = std::time::Instant::now();
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new(), told: FreshTable::told_by(reader.plan) });
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, host.id(), first, n));
@@ -5379,6 +5382,7 @@ impl State {
                     host.slot_tabled(title + k);
                 }
             }
+            TBL_SPLIT[13].fetch_add(booking.elapsed().as_nanos() as u64, Ordering::Relaxed);
             let list_views = crate::descriptor::host::list_views();
             if self.recording == 0 {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -5389,6 +5393,7 @@ impl State {
             // used-resource list names (descriptor arrays).
             for k in 0..n {
                 let index = first + k;
+                let slot_began = std::time::Instant::now();
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
                 if list_views
@@ -5436,11 +5441,14 @@ impl State {
                     if was != (listed.ready, listed.tabled) {
                         crate::descriptor::host::note_listed(recording, words, listed);
                     }
+                    TBL_SPLIT[14].fetch_add(slot_began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    TBL_SPLIT[15].fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
                 let used = group.entry(k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
+                        let _constant = TblSpent(16, 17, slot_began);
                         if let Some((buffer, gpu)) = list.place_constant(address as usize, size as usize) {
                             host.constant_at(index, &buffer, gpu, size);
                             continue;
@@ -6270,7 +6278,7 @@ impl Drop for BindSpent {
 /// dispatches ([`State::tables`]): nanoseconds looking at which need a copy,
 /// nanoseconds and entries made directly, nanoseconds and tables found made in
 /// the list, nanoseconds of tables made, their slots, those tables.
-pub(crate) static TBL_SPLIT: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
+pub(crate) static TBL_SPLIT: [std::sync::atomic::AtomicU64; 18] = [const { std::sync::atomic::AtomicU64::new(0) }; 18];
 
 /// Adds the time since its start to [`TBL_SPLIT`] and one to a count when dropped.
 struct TblSpent(usize, usize, std::time::Instant);
@@ -6285,10 +6293,10 @@ impl Drop for TblSpent {
 /// The frame line of [`EI_SPLIT`].
 pub(crate) fn ei_line(frames: f64) {
     let e: [f64; 10] = std::array::from_fn(|i| EI_SPLIT[i].swap(0, Ordering::Relaxed) as f64 / frames);
-    let t: [f64; 12] = std::array::from_fn(|i| TBL_SPLIT[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let t: [f64; 18] = std::array::from_fn(|i| TBL_SPLIT[i].swap(0, Ordering::Relaxed) as f64 / frames);
     tracing::info!(
-        "descriptor tables per frame (all threads): looking at which need a copy {:.1} ms; entries made directly {:.0} in {:.1} ms; tables found made in the list {:.0} in {:.1} ms; tables made {:.0} ({:.0} slots) in {:.1} ms; of all that: views made ready for reading {:.0} in {:.1} ms, views made anew {:.1} ms, title slots mirrored {:.1} ms",
-        t[0] / 1e6, t[2], t[1] / 1e6, t[4], t[3] / 1e6, t[7], t[6], t[5] / 1e6, t[9], t[8] / 1e6, t[10] / 1e6, t[11] / 1e6,
+        "descriptor tables per frame (all threads): looking at which need a copy {:.1} ms; entries made directly {:.0} in {:.1} ms; tables found made in the list {:.0} in {:.1} ms; tables made {:.0} ({:.0} slots) in {:.1} ms; of all that: views made ready for reading {:.0} in {:.1} ms, views made anew {:.1} ms, title slots mirrored {:.1} ms; in tables made: slots taken {:.1} ms, the title's slots booked {:.1} ms, views from the list's own {:.0} in {:.1} ms, constant buffers {:.0} in {:.1} ms",
+        t[0] / 1e6, t[2], t[1] / 1e6, t[4], t[3] / 1e6, t[7], t[6], t[5] / 1e6, t[9], t[8] / 1e6, t[10] / 1e6, t[11] / 1e6, t[12] / 1e6, t[13] / 1e6, t[15], t[14] / 1e6, t[17], t[16] / 1e6,
     );
     let b: [f64; 5] = std::array::from_fn(|i| BIND_SPLIT[i].swap(0, Ordering::Relaxed) as f64 / frames / 1e6);
     tracing::info!(
