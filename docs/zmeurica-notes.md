@@ -3,6 +3,51 @@
 Read this first in a new session. It is what was found and decided while porting
 the Xbox Series build to an AMD PC, and where the work stands.
 
+## Update, 29 November 2026 (on the AMD PC itself)
+
+Repo now at `C:\CHESTII\GTA 6\github-zmeurica`, game at `C:\CHESTII\GTA 6\GTA.6.Recomp-InsaneRamZes\Game`
+(`victory.toml` points there). Branches, all local (nothing pushed):
+- `merge-nvidia-main`: VIctory-NVIDIA main merged (262 commits). Conflict choices in the merge commit message:
+  upstream's pool rewrite taken (this fork's block gate off), upstream's thin.rs taken (descriptor-slot gate
+  dropped), NAN_SCRUB/F9 upstream's copies.
+- `try-perf-prs` (on top): ports of upstream PRs #1556 (batched no-op refreshes, one journal read lock,
+  binary-searched `ahead`) and #1853 (`VICTORY_GUARD_PARTS`), plus a test fix.
+
+Last driver crash (28 Nov, 0x887A0006) was a run with `VICTORY_BVH_BUILDER=1` from a separate `Game\victory.exe`.
+Always play from `target\release\victory.exe` with `--series-s --dlss off --set VICTORY_BVH_BUILDER=0`.
+
+**Since the merge `VICTORY_FAULT_UNLOCKED` is ON by default** (upstream reads it with `toggled!`; our old main had
+`asked_for!`). Our old main + `=1` gave Jason's shirt black spots; `=0` restores the locked faults.
+
+Measured (route: Lucia police car → Jason boat at a dock; compare at equal draws, heavy = 4-6k draws):
+
+| run | 4-6k fps | submitting thread | refreshes | heap pass |
+|---|---|---|---|---|
+| old main, RT off (baseline) | 13.7 | 64.9 ms | 26.7 | 28.5 |
+| merge | 14.1 | 64.7 | 26.8 | 29.8 |
+| merge + RYUKI/IHLAMUR123 switch set | ~13.8 | 63.7 | 26.3 | - |
+| merge + `VICTORY_WIDE_CHUNK=16` | 14.1 | 65.2 | 27.6 | - |
+| merge + `VICTORY_GUARD_REST=33000` | worse (12.6 at fewer draws): copies doubled to 93 MB | | | |
+| try-perf-prs + `FAULT_UNLOCKED=0 GUARD_PARTS=4` | 14.5 | 64.1 | 28.2 | **25.3** |
+
+None of the switch sets moved FPS. Frame time ≈ submitting thread time (the card is idle ~60% of a frame).
+
+Where the refreshes go (heavy frames, release counters added temporarily, in `git stash` "refresh counters"):
+~1,160 updates a frame copy ~50 MB; **inside them 52.9 ms (summed over threads) is asking the write watch /
+guards** (`watch::writes` → `guard()` for GUARDED view memory, which `ask_ahead` leaves out), only 23 ms copying.
+`guard()` holds the guards' lock across `VirtualProtect` calls: the same lock the title's threads wait for.
+So the next real gain is in `watch::guard` / the guards' lock (batching protections, protecting outside the
+lock, or sharding it), or the unified-memory redesign. `stellarr-studio/kelvaroq` has published its source
+(`src`, `native`) with a new memory system: read it first.
+
+Quality notes from today (not yet worked on): white faces for a second (upstream's neutral stand-in while
+textures load, e.g. the café at the start), square dust when the plane takes off (particle texture late),
+Jason's beard gone for a second, distant trees flicker, plasticine faces (upstream leaves out the
+face-relocation pass; `PLAY_FACES_FIX.cmd` turns it on). Leads: MTrv0 `VICTORY_LIST_TWINS_MOVE` (trees at
+10-20 m), RAZDA4A-XEN `dev` branch "raw twin fix for foliage/trees/props".
+
+The owner's rule: FPS first, but never by lowering image quality. AMD first, NVIDIA later.
+
 ## The test PC
 
 - Ryzen 7 5800XT (8 cores / 16 threads), Radeon RX 9070 XT 16 GB (RDNA4), 32 GB RAM, Windows 11.
