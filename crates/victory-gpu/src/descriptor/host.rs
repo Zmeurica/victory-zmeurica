@@ -4063,7 +4063,11 @@ impl HostHeap {
             let views = views.as_mut()?;
             if views.recording != recording {
                 views.recording = recording;
-                views.made.clear();
+                let frame = crate::frame::current();
+                if !views_for_frame() || views.frame != frame {
+                    views.made.clear();
+                    views.frame = frame;
+                }
             }
             let twins = self.twins.get(index as usize).is_some();
             let emit = |made: &ListView, views: &ListViews| -> Listed {
@@ -4083,11 +4087,35 @@ impl HostHeap {
                 LV_SPLIT[2].fetch_add(1 + u64::from(made.twin && twins), std::sync::atomic::Ordering::Relaxed);
                 made.listed
             };
-            if let Some(made) = views.made.get(&words) {
+            // Made for another recording of this frame: a texture view whose
+            // texture is as it was is taken again, with what was known of it
+            // for that recording forgotten; anything else is made anew in its
+            // slots.
+            let mut again = None;
+            if let Some(made) = views.made.get_mut(&words)
+                && made.recording != recording
+            {
+                if made.signature.is_some() && texture_signature(&made.view) == made.signature {
+                    made.recording = recording;
+                    made.listed.ready = (0, 0, false);
+                    made.listed.tabled = None;
+                } else {
+                    again = Some(made.at);
+                }
+            }
+            if again.is_none()
+                && let Some(made) = views.made.get(&words)
+            {
                 return Some(emit(made, views));
             }
             let view = super::view_at(words[1], words[2])?;
-            let at = 2 * views.made.len() as u32;
+            let mut at = again.unwrap_or(2 * views.made.len() as u32);
+            // Full (kept for a frame, it fills sooner): begun again. What is
+            // copied from these slots was copied when it was made.
+            if at >= ListViews::SLOTS && again.is_none() && views_for_frame() {
+                views.made.clear();
+                at = 0;
+            }
             // (A constant buffer's bytes are copied for each draw.)
             if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
                 return None;
@@ -4101,7 +4129,8 @@ impl HostHeap {
                 ready: (0, 0, false),
                 tabled: None,
             };
-            let entry = ListView { view, at, twin, stride_word, kept, listed };
+            let signature = texture_signature(&view);
+            let entry = ListView { view, at, twin, stride_word, kept, listed, recording, signature };
             let result = emit(&entry, views);
             views.made.insert(words, entry);
             Some(result)
@@ -8634,6 +8663,32 @@ struct ListView {
     stride_word: u32,
     kept: Kept,
     listed: Listed,
+    /// The recording it was last used for.
+    recording: u64,
+    /// For a texture view: what it was made from ([`texture_signature`]),
+    /// so that a later recording of the same frame can take it again.
+    signature: Option<(usize, u32, u32)>,
+}
+
+/// What a texture view's descriptor depends on beside its record: the host
+/// texture, the first level shown (levels on demand) and the base level.
+/// `None`: not a texture view (buffer views name host copies that may move).
+fn texture_signature(view: &View) -> Option<(usize, u32, u32)> {
+    let View::Shader(resource, _) = view else { return None };
+    let resource = *resource as crate::object::This;
+    let copy = crate::resource::host_copy(resource)?;
+    let first = crate::resource::first_shown(resource).unwrap_or(u32::MAX);
+    Some((windows::core::Interface::as_raw(&copy.texture) as usize, first, copy.base))
+}
+
+/// Whether a thread keeps the texture views it made for one recording for the
+/// next recordings of the same frame (`VICTORY_LIST_VIEWS_FRAME=0`: each
+/// recording makes its own, as before). A frame's lists name the same
+/// textures again and again: some 75 ms a frame of all threads went into
+/// making them anew per recording (run of 29 November, 19:25). One taken
+/// again is checked first: the same host texture and levels, else made anew.
+fn views_for_frame() -> bool {
+    crate::toggled!("VICTORY_LIST_VIEWS_FRAME")
 }
 
 /// The descriptors a thread made for one recording of a list, by the record
@@ -8664,6 +8719,7 @@ struct ListViews {
     heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
+    frame: u64,
     made: std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
 }
 
@@ -8684,7 +8740,7 @@ impl ListViews {
                 .ok()?;
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
-            Some(ListViews { recording: 0, heap, step, start, made: Default::default() })
+            Some(ListViews { recording: 0, heap, step, start, frame: 0, made: Default::default() })
         }
     }
 
