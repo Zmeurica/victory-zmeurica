@@ -701,6 +701,14 @@ impl Drop for StagingPiece {
 
 /// `bytes` of upload memory, all zeros: the buffer it lies in, where in
 /// that buffer, and its mapping. `None`: not pooled.
+/// Whether staging blocks of textures lie in the card's memory the CPU maps
+/// (resizable BAR; `VICTORY_STAGING_BAR=1`, off by default): the copy to the
+/// texture then reads the card's own memory. After monte-alt/vesper's
+/// `VESPER_REBAR_STAGING` (5800X3D + RX 9070 XT: preparing 23.3 -> 18.9 ms).
+fn staging_bar() -> bool {
+    crate::asked_for!("VICTORY_STAGING_BAR")
+}
+
 pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPiece, ID3D12Resource, u64, *mut u8)> {
     if !on() {
         return None;
@@ -715,7 +723,15 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
         if speculative && !crate::residency::allow_staging_growth(false) {
             return None;
         }
-        let (buffer, data) = host.upload_buffer(BLOCK)?;
+        // `VICTORY_STAGING_BAR=1`: the block in the card's memory the CPU maps
+        // (resizable BAR) while the card is under 85 % of its budget; else the
+        // PC's, as before.
+        let on_card = staging_bar()
+            && host.video_memory().is_none_or(|[budget, used, ..]| used + BLOCK <= budget / 100 * 85);
+        let (buffer, data) = on_card
+            .then(|| host.mapped_card_buffer(BLOCK, false))
+            .flatten()
+            .or_else(|| host.upload_buffer(BLOCK))?;
         crate::host::name(&buffer, || "staging of textures (a block)".into());
         Some(Upload(buffer, data))
     })?;
