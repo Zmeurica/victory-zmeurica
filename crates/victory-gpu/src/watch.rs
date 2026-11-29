@@ -1784,12 +1784,70 @@ pub(crate) fn asks() -> [u64; 13] {
 
 /// The guards' lock, the wait for it counted.
 fn guards_timed() -> std::sync::MutexGuard<'static, Guards> {
-    #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     let g = guards();
+    let waited = started.elapsed().as_nanos() as u64;
+    GUARD_SPLIT[GS_LOCK_WAIT].fetch_add(waited, std::sync::atomic::Ordering::Relaxed);
+    GUARD_SPLIT[GS_LOCK_TAKES].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
-    tally(7, started.elapsed().as_nanos() as u64);
+    tally(7, waited);
     g
+}
+
+/// Since the last frame line, in every build, what [`guard_parts`] spends
+/// (nanoseconds unless said, all threads summed): its calls, their time,
+/// those that found the range clean at once, the wait for the guards' lock
+/// (every taker's, the title's faults among them), `VirtualProtect` calls
+/// for our own views and their time and blocks, the walk of the other views
+/// of the pages ([`cover`]) and its `VirtualProtect` calls, the questions
+/// to Windows about holes and views, and the blocks told as written.
+static GUARD_SPLIT: [std::sync::atomic::AtomicU64; 13] = [const { std::sync::atomic::AtomicU64::new(0) }; 13];
+const GS_CALLS: usize = 0;
+const GS_NS: usize = 1;
+const GS_CLEAN: usize = 2;
+const GS_LOCK_WAIT: usize = 3;
+const GS_PROTECT_CALLS: usize = 4;
+const GS_PROTECT_NS: usize = 5;
+const GS_PROTECT_BLOCKS: usize = 6;
+const GS_COVER_NS: usize = 7;
+const GS_ALIAS_CALLS: usize = 8;
+const GS_QUERY_NS: usize = 9;
+const GS_WRITTEN: usize = 10;
+const GS_LOCK_TAKES: usize = 11;
+const GS_HELD_NS: usize = 12;
+
+/// The frame line of [`GUARD_SPLIT`].
+pub(crate) fn guard_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let g: [f64; 13] = std::array::from_fn(|i| GUARD_SPLIT[i].swap(0, Relaxed) as f64 / frames);
+    if g[GS_CALLS] == 0.0 {
+        return;
+    }
+    let ms = |i: usize| g[i] / 1e6;
+    tracing::info!(
+        "the guards per frame (all threads): {:.0} askings in {:.2} ms, {:.0} of them clean at once, {:.0} blocks told written; \
+         the guards' lock taken {:.0} times, {:.2} ms waited for it (title faults among them), {:.2} ms held by askings; \
+         {:.0} VirtualProtect of our views over {:.0} blocks in {:.2} ms; other views of the pages: {:.2} ms, {:.0} of them \
+         made read-only; {:.2} ms asking Windows about holes and views",
+        g[GS_CALLS],
+        ms(GS_NS),
+        g[GS_CLEAN],
+        g[GS_WRITTEN],
+        g[GS_LOCK_TAKES],
+        ms(GS_LOCK_WAIT),
+        ms(GS_HELD_NS),
+        g[GS_PROTECT_CALLS],
+        g[GS_PROTECT_BLOCKS],
+        ms(GS_PROTECT_NS),
+        ms(GS_COVER_NS),
+        g[GS_ALIAS_CALLS],
+        ms(GS_QUERY_NS),
+    );
+}
+
+/// Adds the nanoseconds since `since` to [`GUARD_SPLIT`]`[at]`.
+fn guard_spent(at: usize, since: std::time::Instant) {
+    GUARD_SPLIT[at].fetch_add(since.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// A set of blocks, a bit each: a fault, or a look at a range of thousands of
@@ -2297,6 +2355,18 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
 /// [`guard`], with the parts of each block written (a bit for each 4 KiB):
 /// those a write fault opened ([`part_open`]), else all of them.
 fn guard_parts(start: usize, end: usize) -> Option<Vec<(usize, u16)>> {
+    let began = std::time::Instant::now();
+    let told = guard_parts_counted(start, end);
+    GUARD_SPLIT[GS_CALLS].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    guard_spent(GS_NS, began);
+    if let Some(told) = &told {
+        GUARD_SPLIT[GS_WRITTEN].fetch_add(told.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+    told
+}
+
+/// [`guard_parts`], its time counted by the caller.
+fn guard_parts_counted(start: usize, end: usize) -> Option<Vec<(usize, u16)>> {
     // A range whose first block the guards hold already (read-only by our
     // hand, or noted absent) is a view: no question to Windows. The
     // question walks the page tables to the end of the pages that share the
@@ -2311,7 +2381,12 @@ fn guard_parts(start: usize, end: usize) -> Option<Vec<(usize, u16)>> {
             let g = guards_timed();
             g.protected.contains(first) || g.absent.contains(first)
         });
-    if !known && !is_view(start, end) {
+    if !known && !{
+        let asked = std::time::Instant::now();
+        let view = is_view(start, end);
+        guard_spent(GS_QUERY_NS, asked);
+        view
+    } {
         return None;
     }
     install();
@@ -2325,10 +2400,12 @@ fn guard_parts(start: usize, end: usize) -> Option<Vec<(usize, u16)>> {
             // Nothing written, mapped or new since the range was last taken.
             #[cfg(feature = "diagnostics")]
             tally(3, 1);
+            GUARD_SPLIT[GS_CLEAN].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Some(Vec::new());
         }
         g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect()
     };
+    let asked = std::time::Instant::now();
     let mut came: Vec<(usize, bool)> = Vec::new();
     let mut uncommitted_until = first;
     for block in unsure {
@@ -2344,8 +2421,10 @@ fn guard_parts(start: usize, end: usize) -> Option<Vec<(usize, u16)>> {
             came.push((block, is_view(block * BLOCK, (block + 1) * BLOCK)));
         }
     }
+    guard_spent(GS_QUERY_NS, asked);
     let rest = rest();
     let mut g = guards_timed();
+    let held = std::time::Instant::now();
     // Read under the lock: a view made real meanwhile (`title_memory_made_real`, which
     // opens it under this lock) must not be taken as still soft, guarded with no protection.
     let soft = soft_runs(first * BLOCK, (last - first) * BLOCK);
@@ -2430,6 +2509,7 @@ fn guard_parts(start: usize, end: usize) -> Option<Vec<(usize, u16)>> {
         protect(&mut g, from, to, &soft);
     }
     drop(g);
+    guard_spent(GS_HELD_NS, held);
     #[cfg(feature = "diagnostics")]
     crate::faultbook::note(crate::faultbook::What::Asked, first, last, written.len() as u64);
     Some(written.into_iter().zip(parts).collect())
@@ -2514,6 +2594,14 @@ pub(crate) static ALIASES: [std::sync::atomic::AtomicU64; 3] = [const { std::syn
 /// it), a write through it would not be seen: that block is not clean, and
 /// told as written at every asking, until it can. Whether all are covered.
 fn cover(g: &mut Guards, from: usize, to: usize) -> bool {
+    let began = std::time::Instant::now();
+    let all = cover_counted(g, from, to);
+    guard_spent(GS_COVER_NS, began);
+    all
+}
+
+/// [`cover`], its time counted there.
+fn cover_counted(g: &mut Guards, from: usize, to: usize) -> bool {
     let mut all = true;
     for (page, others) in elsewhere(from * BLOCK, (to - from) * BLOCK) {
         let block = page / BLOCK;
@@ -2525,6 +2613,7 @@ fn cover(g: &mut Guards, from: usize, to: usize) -> bool {
         g.alias(block);
         let mut covered = true;
         for other in others {
+            GUARD_SPLIT[GS_ALIAS_CALLS].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             covered &= protect_alias(g, other / BLOCK);
         }
         if !covered {
@@ -2611,7 +2700,6 @@ fn protect_here(g: &mut Guards, from: usize, to: usize, soft: &[(usize, usize)])
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     let set = |from: usize, to: usize| {
         let mut old = 0;
-        #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         // SAFETY: title view memory; only its protection changes.
         let mut done = unsafe {
@@ -2629,6 +2717,9 @@ fn protect_here(g: &mut Guards, from: usize, to: usize, soft: &[(usize, usize)])
             unsafe { VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, old, &mut old) };
             done = false;
         }
+        GUARD_SPLIT[GS_PROTECT_CALLS].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        GUARD_SPLIT[GS_PROTECT_BLOCKS].fetch_add((to - from) as u64, std::sync::atomic::Ordering::Relaxed);
+        guard_spent(GS_PROTECT_NS, started);
         #[cfg(feature = "diagnostics")]
         {
             tally(5, (to - from) as u64);
@@ -3998,7 +4089,7 @@ mod tests {
     /// view gets no answer from it (its caller asks `writes` then).
     #[test]
     fn a_known_view_is_answered_without_the_kernel() {
-        let _one = crate::watch::one_view_test();
+        let _one = crate::watch::test_asking_lock();
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, FILE_MAP_WRITE, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MapViewOfFile, UnmapViewOfFile,
             VirtualAlloc, VirtualFree,

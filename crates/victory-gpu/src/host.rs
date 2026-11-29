@@ -9272,6 +9272,7 @@ fn submit_split_line(frames: f64) {
              {again:.1} begun again after a wait for flights"
         );
     }
+    crate::watch::guard_line(frames);
 }
 
 /// More of the preparing, per frame, for the frame-rate line (diagnostics).
