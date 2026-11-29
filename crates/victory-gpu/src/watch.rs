@@ -2159,15 +2159,17 @@ fn guards() -> GuardsHeld {
 }
 
 /// How long a taker of the guards' lock spins for it before it sleeps
-/// (`VICTORY_GUARD_SPIN_US`, microseconds, default 50; 0 sleeps at once, as
+/// (`VICTORY_GUARD_SPIN_US`, microseconds, default 0: sleeps at once, as
 /// before). The lock is held some 7 µs a take, and a sleeper is woken some
 /// 150 µs after it is let go (run of 29 November: 800 title write faults a
 /// frame held it 5.6 ms in all and waited 144 ms for it): a taker that spins
-/// takes it as soon as it is free.
+/// takes it as soon as it is free. Spinning 50 µs (run of 29 November, 15:03)
+/// did not help: the faults still waited ~90 µs each, behind bursts of
+/// other faults rather than a slow wake, so it is off by default.
 fn guard_spin() -> std::time::Duration {
     static SPIN: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
     *SPIN.get_or_init(|| {
-        let us = std::env::var("VICTORY_GUARD_SPIN_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(50);
+        let us = std::env::var("VICTORY_GUARD_SPIN_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
         std::time::Duration::from_micros(us)
     })
 }
