@@ -9309,6 +9309,7 @@ fn submit_split_line(frames: f64) {
         );
     }
     crate::watch::guard_line(frames);
+    crate::watch::writes_line(frames);
 }
 
 /// More of the preparing, per frame, for the frame-rate line (diagnostics).
