@@ -5329,7 +5329,7 @@ impl State {
                         {
                             let k = u.table_offset_dwords / 8;
                             host.texture_slot_tabled(title + k, true);
-                            host.mirror_after(list, title + k, table + u64::from(k) * 32);
+                            { let mirroring = std::time::Instant::now(); host.mirror_after(list, title + k, table + u64::from(k) * 32); TBL_SPLIT[11].fetch_add(mirroring.elapsed().as_nanos() as u64, Ordering::Relaxed); }
                         }
                     }
                 }
@@ -5430,7 +5430,7 @@ impl State {
                         listed.tabled = Some((title + k, kind.is_some()));
                         host.texture_slot_tabled(title + k, kind.is_some());
                         if kind.is_some() {
-                            host.mirror_after(list, title + k, table + u64::from(k) * 32);
+                            { let mirroring = std::time::Instant::now(); host.mirror_after(list, title + k, table + u64::from(k) * 32); TBL_SPLIT[11].fetch_add(mirroring.elapsed().as_nanos() as u64, Ordering::Relaxed); }
                         }
                     }
                     if was != (listed.ready, listed.tabled) {
@@ -5454,7 +5454,9 @@ impl State {
                         host.constant_at(index, &buffer, gpu, size);
                     }
                     Some(view) => {
+                        let making = std::time::Instant::now();
                         host.make_at(index, &view);
+                        TBL_SPLIT[10].fetch_add(making.elapsed().as_nanos() as u64, Ordering::Relaxed);
                         let kind = used.map(|u| u.kind).or_else(|| {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
                         });
@@ -5471,7 +5473,7 @@ impl State {
                         {
                             host.texture_slot_tabled(title + k, kind.is_some());
                             if kind.is_some() {
-                                host.mirror_after(list, title + k, table + u64::from(k) * 32);
+                                { let mirroring = std::time::Instant::now(); host.mirror_after(list, title + k, table + u64::from(k) * 32); TBL_SPLIT[11].fetch_add(mirroring.elapsed().as_nanos() as u64, Ordering::Relaxed); }
                             }
                         }
                     }
@@ -6268,7 +6270,7 @@ impl Drop for BindSpent {
 /// dispatches ([`State::tables`]): nanoseconds looking at which need a copy,
 /// nanoseconds and entries made directly, nanoseconds and tables found made in
 /// the list, nanoseconds of tables made, their slots, those tables.
-pub(crate) static TBL_SPLIT: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+pub(crate) static TBL_SPLIT: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
 
 /// Adds the time since its start to [`TBL_SPLIT`] and one to a count when dropped.
 struct TblSpent(usize, usize, std::time::Instant);
@@ -6283,10 +6285,10 @@ impl Drop for TblSpent {
 /// The frame line of [`EI_SPLIT`].
 pub(crate) fn ei_line(frames: f64) {
     let e: [f64; 10] = std::array::from_fn(|i| EI_SPLIT[i].swap(0, Ordering::Relaxed) as f64 / frames);
-    let t: [f64; 8] = std::array::from_fn(|i| TBL_SPLIT[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let t: [f64; 12] = std::array::from_fn(|i| TBL_SPLIT[i].swap(0, Ordering::Relaxed) as f64 / frames);
     tracing::info!(
-        "descriptor tables per frame (all threads): looking at which need a copy {:.1} ms; entries made directly {:.0} in {:.1} ms; tables found made in the list {:.0} in {:.1} ms; tables made {:.0} ({:.0} slots) in {:.1} ms",
-        t[0] / 1e6, t[2], t[1] / 1e6, t[4], t[3] / 1e6, t[7], t[6], t[5] / 1e6,
+        "descriptor tables per frame (all threads): looking at which need a copy {:.1} ms; entries made directly {:.0} in {:.1} ms; tables found made in the list {:.0} in {:.1} ms; tables made {:.0} ({:.0} slots) in {:.1} ms; of all that: views made ready for reading {:.0} in {:.1} ms, views made anew {:.1} ms, title slots mirrored {:.1} ms",
+        t[0] / 1e6, t[2], t[1] / 1e6, t[4], t[3] / 1e6, t[7], t[6], t[5] / 1e6, t[9], t[8] / 1e6, t[10] / 1e6, t[11] / 1e6,
     );
     let b: [f64; 5] = std::array::from_fn(|i| BIND_SPLIT[i].swap(0, Ordering::Relaxed) as f64 / frames / 1e6);
     tracing::info!(
@@ -6656,6 +6658,7 @@ fn records_hash(table: u64, n: u32) -> u64 {
 }
 
 fn readable(list: &HostList, kind: ResourceType, view: &View) {
+    let _readable = TblSpent(8, 9, std::time::Instant::now());
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
