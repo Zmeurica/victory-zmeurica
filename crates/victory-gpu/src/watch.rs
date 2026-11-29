@@ -1783,7 +1783,8 @@ pub(crate) fn asks() -> [u64; 13] {
 }
 
 /// The guards' lock, the wait for it counted.
-fn guards_timed() -> std::sync::MutexGuard<'static, Guards> {
+#[track_caller]
+fn guards_timed() -> GuardsHeld {
     let started = std::time::Instant::now();
     let g = guards();
     let waited = started.elapsed().as_nanos() as u64;
@@ -1819,6 +1820,7 @@ const GS_HELD_NS: usize = 12;
 /// The frame line of [`GUARD_SPLIT`].
 pub(crate) fn guard_line(frames: f64) {
     use std::sync::atomic::Ordering::Relaxed;
+    guard_holders_line(frames);
     let g: [f64; 13] = std::array::from_fn(|i| GUARD_SPLIT[i].swap(0, Relaxed) as f64 / frames);
     if g[GS_CALLS] == 0.0 {
         return;
@@ -2135,15 +2137,96 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
 
 /// The guards' lock, with what faults opened without it settled first
 /// ([`settle`]).
-fn guards() -> std::sync::MutexGuard<'static, Guards> {
+#[track_caller]
+fn guards() -> GuardsHeld {
+    let at = std::panic::Location::caller().line() as usize;
+    let asked = std::time::Instant::now();
     let mut g = match GUARDS.try_lock() {
         Ok(g) => g,
         // (Held by this, whoever panicked with it: not to be asked for again.)
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => waited(3, || GUARDS.lock().unwrap_or_else(|e| e.into_inner())),
     };
+    let since = std::time::Instant::now();
+    holder(at).wait.fetch_add(since.saturating_duration_since(asked).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     settle(&mut g);
-    g
+    GuardsHeld { g, since, at }
+}
+
+/// The guards' lock held ([`guards`]): its hold time is counted, by the
+/// line that took it, for the frame line ([`guard_holders_line`]).
+struct GuardsHeld {
+    g: std::sync::MutexGuard<'static, Guards>,
+    since: std::time::Instant,
+    at: usize,
+}
+
+impl std::ops::Deref for GuardsHeld {
+    type Target = Guards;
+    fn deref(&self) -> &Guards {
+        &self.g
+    }
+}
+
+impl std::ops::DerefMut for GuardsHeld {
+    fn deref_mut(&mut self) -> &mut Guards {
+        &mut self.g
+    }
+}
+
+impl Drop for GuardsHeld {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let h = holder(self.at);
+        h.held.fetch_add(self.since.elapsed().as_nanos() as u64, Relaxed);
+        h.takes.fetch_add(1, Relaxed);
+    }
+}
+
+/// What one line of this file spent on the guards' lock since the last
+/// frame line: nanoseconds waiting for it, nanoseconds holding it, takes.
+struct Holder {
+    wait: std::sync::atomic::AtomicU64,
+    held: std::sync::atomic::AtomicU64,
+    takes: std::sync::atomic::AtomicU64,
+}
+
+/// [`Holder`]s by line (lines past the last share the last).
+static HOLDERS: [Holder; 8192] = [const {
+    Holder {
+        wait: std::sync::atomic::AtomicU64::new(0),
+        held: std::sync::atomic::AtomicU64::new(0),
+        takes: std::sync::atomic::AtomicU64::new(0),
+    }
+}; 8192];
+
+fn holder(line: usize) -> &'static Holder {
+    &HOLDERS[line.min(HOLDERS.len() - 1)]
+}
+
+/// The frame line of [`HOLDERS`]: the lines that held the guards' lock
+/// longest, with their wait, hold and takes per frame.
+fn guard_holders_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut lines: Vec<(usize, f64, f64, f64)> = HOLDERS
+        .iter()
+        .enumerate()
+        .filter_map(|(line, h)| {
+            let takes = h.takes.swap(0, Relaxed);
+            let (wait, held) = (h.wait.swap(0, Relaxed), h.held.swap(0, Relaxed));
+            (takes != 0).then(|| (line, wait as f64 / frames / 1e6, held as f64 / frames / 1e6, takes as f64 / frames))
+        })
+        .collect();
+    if lines.is_empty() {
+        return;
+    }
+    lines.sort_by(|a, b| (b.1 + b.2).total_cmp(&(a.1 + a.2)));
+    let top: Vec<String> = lines
+        .iter()
+        .take(8)
+        .map(|(line, wait, held, takes)| format!("watch.rs:{line} {takes:.0}x wait {wait:.2} held {held:.2}"))
+        .collect();
+    tracing::info!("the guards' lock per frame, by taker (ms): {}", top.join("; "));
 }
 
 /// The 4 KiB pages of title memory that what shaders wrote was put into,
@@ -2376,10 +2459,20 @@ fn guard_parts_counted(start: usize, end: usize) -> Option<Vec<(usize, u16)>> {
     // `VICTORY_GUARD_ASK=1` asks every time, as before.
     static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
+    // The lock, once taken, is kept to the end where nothing is to be asked
+    // of Windows: each take is a wait behind the title's faults and file
+    // reads (`VICTORY_GUARD_ONE_TAKE=0` takes it anew at each step, as
+    // before).
+    let one_take = crate::toggled!("VICTORY_GUARD_ONE_TAKE");
+    let mut kept: Option<GuardsHeld> = None;
     let known = !*ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1"))
         && (PROTECTED.any(first, first + 1) || {
             let g = guards_timed();
-            g.protected.contains(first) || g.absent.contains(first)
+            let known = g.protected.contains(first) || g.absent.contains(first);
+            if known && one_take {
+                kept = Some(g);
+            }
+            known
         });
     if !known && !{
         let asked = std::time::Instant::now();
@@ -2394,8 +2487,11 @@ fn guard_parts_counted(start: usize, end: usize) -> Option<Vec<(usize, u16)>> {
     // runtime's. Windows is asked with the lock not held (the range is, no
     // other thread asks about it: `ASKING`); what the runtime tells meanwhile
     // takes the block out of the set, and it is looked at as any other.
-    let unsure: Vec<usize> = {
-        let g = guards_timed();
+    let (unsure, kept): (Vec<usize>, Option<GuardsHeld>) = {
+        let g = match kept.take() {
+            Some(g) => g,
+            None => guards_timed(),
+        };
         if g.clean.range(first..last).count() == last - first && !BESIDE.any(first, last) && !unsettled(first, last) {
             // Nothing written, mapped or new since the range was last taken.
             #[cfg(feature = "diagnostics")]
@@ -2403,7 +2499,10 @@ fn guard_parts_counted(start: usize, end: usize) -> Option<Vec<(usize, u16)>> {
             GUARD_SPLIT[GS_CLEAN].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Some(Vec::new());
         }
-        g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect()
+        let unsure: Vec<usize> = g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect();
+        // Nothing to ask Windows: on with the lock as it is.
+        let keep = one_take && unsure.is_empty();
+        (unsure, keep.then_some(g))
     };
     let asked = std::time::Instant::now();
     let mut came: Vec<(usize, bool)> = Vec::new();
@@ -2423,7 +2522,10 @@ fn guard_parts_counted(start: usize, end: usize) -> Option<Vec<(usize, u16)>> {
     }
     guard_spent(GS_QUERY_NS, asked);
     let rest = rest();
-    let mut g = guards_timed();
+    let mut g = match kept {
+        Some(g) => g,
+        None => guards_timed(),
+    };
     let held = std::time::Instant::now();
     // Read under the lock: a view made real meanwhile (`title_memory_made_real`, which
     // opens it under this lock) must not be taken as still soft, guarded with no protection.
@@ -3449,7 +3551,8 @@ fn allocation_end(at: usize, inside: usize) -> usize {
 
 /// Tells what keeps track of what title memory shows; the guards, with no
 /// block of the range known unmapped.
-fn title_memory_changed(at: usize, len: usize) -> std::sync::MutexGuard<'static, Guards> {
+#[track_caller]
+fn title_memory_changed(at: usize, len: usize) -> GuardsHeld {
     // A placed texture there arrives, goes or changes with no descriptor
     // written.
     crate::descriptor::host::remapped(at, len);
