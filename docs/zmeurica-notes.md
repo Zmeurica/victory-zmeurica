@@ -30,6 +30,11 @@ Launch: `play --series-s --dlss off --set VICTORY_BVH_BUILDER=0 --set VICTORY_GU
 - `VICTORY_FAULT_UNLOCKED=1`: 9.31 on a long run, 12.8 fps at 6-9k, 10.9 at >=9k (best fps).
 - `cargo build --profile fast` + `target-cpu=native` (12 min): thin -4 % a call, frame 10.15: no
   clear gain in one run; not adopted yet.
+- `VICTORY_INDIRECT_BATCH=2`: 11.64, worse: keep 1.
+- `VICTORY_TABLE_BATCH=1` (our port of vesper's table batch, bdfcc2ac): 11.69, thin 5.96 ms per
+  1,000 calls: no gain in one run, opt-in now.
+- Run-to-run noise on this route is about ±1 ms per 1,000 draws: one run per variant is not
+  enough for changes under ~10 %. Next time: two runs each, or a fixed standing spot.
 - To port next (from monte-alt/vesper, tuned on 5800X3D + 9070 XT, same code base renamed VESPER_*):
   `VESPER_TABLE_BATCH` (descriptor/host.rs: one CopyDescriptors per table from a staging heap),
   persistent LIST_VIEWS (32768 slots, free list), `INDIRECT_BATCH=2`, `VESPER_REBAR_STAGING`.
