@@ -2141,16 +2141,35 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
 fn guards() -> GuardsHeld {
     let at = std::panic::Location::caller().line() as usize;
     let asked = std::time::Instant::now();
-    let mut g = match GUARDS.try_lock() {
-        Ok(g) => g,
-        // (Held by this, whoever panicked with it: not to be asked for again.)
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => waited(3, || GUARDS.lock().unwrap_or_else(|e| e.into_inner())),
+    let mut g = loop {
+        match GUARDS.try_lock() {
+            Ok(g) => break g,
+            // (Held by this, whoever panicked with it: not to be asked for again.)
+            Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) if asked.elapsed() < guard_spin() => std::hint::spin_loop(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                break waited(3, || GUARDS.lock().unwrap_or_else(|e| e.into_inner()));
+            }
+        }
     };
     let since = std::time::Instant::now();
     holder(at).wait.fetch_add(since.saturating_duration_since(asked).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     settle(&mut g);
     GuardsHeld { g, since, at }
+}
+
+/// How long a taker of the guards' lock spins for it before it sleeps
+/// (`VICTORY_GUARD_SPIN_US`, microseconds, default 50; 0 sleeps at once, as
+/// before). The lock is held some 7 µs a take, and a sleeper is woken some
+/// 150 µs after it is let go (run of 29 November: 800 title write faults a
+/// frame held it 5.6 ms in all and waited 144 ms for it): a taker that spins
+/// takes it as soon as it is free.
+fn guard_spin() -> std::time::Duration {
+    static SPIN: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *SPIN.get_or_init(|| {
+        let us = std::env::var("VICTORY_GUARD_SPIN_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(50);
+        std::time::Duration::from_micros(us)
+    })
 }
 
 /// The guards' lock held ([`guards`]): its hold time is counted, by the
