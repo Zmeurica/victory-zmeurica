@@ -2177,6 +2177,7 @@ impl State {
             return false;
         }
         self.livery_probe(p);
+        let _after = BindSpent(4, std::time::Instant::now());
         let l = &list.list;
         // Vertex buffers the input layout reads.
         let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
@@ -2261,11 +2262,14 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let l = &list.list;
+        let _bind = BindSpent(0, std::time::Instant::now());
         if !compute {
             crate::shading::drawn(self.shading_rate);
         }
         // Textures picked by index, before anything asks for them.
+        let early = std::time::Instant::now();
         self.early_textures(list, p, compute);
+        BIND_SPLIT[1].fetch_add(early.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if crate::host::walls_trace() {
             self.walls_census(p, compute);
         }
@@ -2388,7 +2392,9 @@ impl State {
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
+            let tabling = std::time::Instant::now();
             let made = self.tables(list, &t.tables, compute, &reach);
+            BIND_SPLIT[2].fetch_add(tabling.elapsed().as_nanos() as u64, Ordering::Relaxed);
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
@@ -2411,6 +2417,7 @@ impl State {
                 } else {
                     crate::memory::Use::Reads
                 };
+                let _memory = BindSpent(3, std::time::Instant::now());
                 let Some(ready) = self.memory_ready(list, t, compute, use_) else {
                     once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
                     return false;
@@ -6234,9 +6241,28 @@ impl Drop for EiSpent {
     }
 }
 
+/// Since the last frame line, all threads, nanoseconds: binding a draw's or
+/// dispatch's state in all ([`State::bind`]), textures picked ahead, descriptor
+/// tables, title memory by address, and a draw's vertex and index buffers after.
+pub(crate) static BIND_SPLIT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// Adds the time since its start to [`BIND_SPLIT`] when dropped.
+struct BindSpent(usize, std::time::Instant);
+
+impl Drop for BindSpent {
+    fn drop(&mut self) {
+        BIND_SPLIT[self.0].fetch_add(self.1.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+
 /// The frame line of [`EI_SPLIT`].
 pub(crate) fn ei_line(frames: f64) {
     let e: [f64; 10] = std::array::from_fn(|i| EI_SPLIT[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let b: [f64; 5] = std::array::from_fn(|i| BIND_SPLIT[i].swap(0, Ordering::Relaxed) as f64 / frames / 1e6);
+    tracing::info!(
+        "bindings of draws and dispatches per frame (all threads, ms): {:.1} in all; textures picked ahead {:.1}, descriptor tables {:.1}, title memory by address {:.1}; a draw's vertex and index buffers after {:.1}",
+        b[0], b[1], b[2], b[3], b[4],
+    );
     if e[5] == 0.0 {
         return;
     }
