@@ -876,16 +876,19 @@ pub(crate) fn ask_views(ranges: &[(usize, usize)]) {
 
 /// Whether a submission asks the guards about the view memory it refreshes
 /// all together, under one take of their lock ([`ask_views`];
-/// `VICTORY_GUARD_BATCH=0`: each range is asked by its own refresh, as
-/// before, two or three takes each).
+/// `VICTORY_GUARD_BATCH=1`; off by default: each range is asked by its own
+/// refresh, two or three takes each).
 ///
 /// Some 250 askings a frame each took the lock two or three times, 600 to
 /// 800 takes, and waited 50 to 100 ms a frame in all for a lock held 15 to
 /// 25 ms (run of 29 November, Jason's House): on a processor full of the
 /// title's threads, each take that finds the lock held sleeps and is woken
-/// late.
+/// late. With the batch (run 16:00) the askings' waits fell from ~75 to ~25
+/// ms a frame, but the submitting thread's time did not move (88.6 against
+/// 86.7 ms): its asking grew by 10.8 ms what the refreshes lost (9 ms), the
+/// guarding done on one thread that the refreshes did on several.
 pub(crate) fn guard_batched() -> bool {
-    crate::toggled!("VICTORY_GUARD_BATCH")
+    crate::asked_for!("VICTORY_GUARD_BATCH")
 }
 
 /// [`guard_parts`] of each of `ranges` (page ranges), with the guards' lock
