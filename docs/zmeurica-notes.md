@@ -18,6 +18,28 @@ ReVIctory 11.0 / 9.2 fps. Guard counters on heavy frames: ~250 askings 64-82 ms,
 taken 600-800 times with 51-99 ms waited for it, VirtualProtect only ~2 ms, alias views ~6.5 ms.
 Next target: the guards' lock (take it once per asking, keep checks that need no lock outside it).
 
+## Measured later on 29 November, and what was read
+
+- Guard lock by taker (frame line "the guards' lock per frame, by taker"): title write faults
+  (`on_write`) ~1,400 a frame wait 130-150 ms in all and hold ~10 ms; askings wait ~30 ms and
+  `publish` ~15-25 ms on the submitting side. Holds are ~7 µs: faults queue behind bursts of faults.
+  `VICTORY_GUARD_ONE_TAKE` (on) and `VICTORY_GUARD_SPIN_US` (off by default) did not move FPS.
+- `VICTORY_INPLACE_PROBE=1`: this driver opens private memory and a SEC_COMMIT section as heaps
+  (reads/writes fine, also with views read-only or unmapped); a SEC_RESERVE section is refused.
+  Census: 736 MB of title buffers = 218 private, 135 one-run view, 382 scattered view pages.
+- `VICTORY_INPLACE=2`: slower (6-9k 10.4, >=9k 7.8 fps) and black eyes indoors. Cause (AMD LLVM
+  memory model, gpuopen RDNA guide): GPU access to system memory is uncached in L2 and not in
+  Infinity Cache on dGPU, every read is a PCIe trip (~32 GB/s on PCIe 4.0). In-place system memory
+  is only for small, CPU-written-every-frame buffers, if at all.
+- GPU upload heaps / ReBAR (VRAM the CPU writes, write-combined, never read by the CPU) would
+  take the staging + card copy out, not the write detection. CPU reads of it are very slow.
+- Emulators (shadPS4, yuzu, Ryujinx, Xenia) use the same page-protection tracking; their wins:
+  re-protect only pages the GPU consumes, merge runs, small writes inline, separate CPU/GPU dirty.
+- DexNom/VIctory: RT on a 7900 XTX at 1.1-1.3 fps. Ported its sampler-choice shader fix
+  (f6822f5c), no FPS change. TaynanGT/Vice-Tay: its AMD gain is `VICTORY_PLACED_ORDER`, on here
+  by default; its read-through is our `VICTORY_PLACED_READS` (~0 refused submissions at Jason's).
+- Next cheap A/B still not done: `VICTORY_FAULT_UNLOCKED=1` alone (faults then skip the lock).
+
 ## Update, 29 November 2026 (on the AMD PC itself)
 
 Repo now at `C:\CHESTII\GTA 6\github-zmeurica`, game at `C:\CHESTII\GTA 6\GTA.6.Recomp-InsaneRamZes\Game`
