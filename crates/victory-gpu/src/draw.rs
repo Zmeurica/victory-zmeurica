@@ -5195,6 +5195,7 @@ impl State {
         reach: &[(u8, u32)],
     ) -> Few<(u8, u32), 16> {
         let mut fresh = [0u64; 4];
+        let snap_began = std::time::Instant::now();
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
             let slot = group.slot;
@@ -5210,18 +5211,23 @@ impl State {
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
             }
         }
+        TBL_SPLIT[0].fetch_add(snap_began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let direct_began = std::time::Instant::now();
         for &(g, e) in &plan.direct {
             let group = &plan.groups[g];
             if !selected_slot(&fresh, group.slot) {
                 self.table_entry(list, &group.entries[e], compute);
             }
         }
+        TBL_SPLIT[1].fetch_add(direct_began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        TBL_SPLIT[2].fetch_add(plan.direct.len() as u64, Ordering::Relaxed);
         let mut made = Few::default();
         for group in &plan.groups {
             let slot = group.slot;
             if !selected_slot(&fresh, slot) {
                 continue;
             }
+            let group_began = std::time::Instant::now();
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
                 continue;
             };
@@ -5296,6 +5302,7 @@ impl State {
             }
             if let Some(known) = self.fresh_tables.get_mut(&key) {
                 crate::host::slot_stats::cache(crate::host::slot_stats::HAD, n);
+                let _hit = TblSpent(3, 4, group_began);
                 let first = known.first;
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
@@ -5347,6 +5354,8 @@ impl State {
                 made.push((slot, first * 32));
                 continue;
             }
+            let _make = TblSpent(5, 7, group_began);
+            TBL_SPLIT[6].fetch_add(u64::from(n), Ordering::Relaxed);
             let Some(first) = host.dynamic(n).or_else(|| crate::host::wait_for_slots(|| host.dynamic(n))) else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
@@ -6255,9 +6264,30 @@ impl Drop for BindSpent {
     }
 }
 
+/// Since the last frame line, all threads: descriptor tables of draws and
+/// dispatches ([`State::tables`]): nanoseconds looking at which need a copy,
+/// nanoseconds and entries made directly, nanoseconds and tables found made in
+/// the list, nanoseconds of tables made, their slots, those tables.
+pub(crate) static TBL_SPLIT: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+/// Adds the time since its start to [`TBL_SPLIT`] and one to a count when dropped.
+struct TblSpent(usize, usize, std::time::Instant);
+
+impl Drop for TblSpent {
+    fn drop(&mut self) {
+        TBL_SPLIT[self.0].fetch_add(self.2.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        TBL_SPLIT[self.1].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// The frame line of [`EI_SPLIT`].
 pub(crate) fn ei_line(frames: f64) {
     let e: [f64; 10] = std::array::from_fn(|i| EI_SPLIT[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let t: [f64; 8] = std::array::from_fn(|i| TBL_SPLIT[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    tracing::info!(
+        "descriptor tables per frame (all threads): looking at which need a copy {:.1} ms; entries made directly {:.0} in {:.1} ms; tables found made in the list {:.0} in {:.1} ms; tables made {:.0} ({:.0} slots) in {:.1} ms",
+        t[0] / 1e6, t[2], t[1] / 1e6, t[4], t[3] / 1e6, t[7], t[6], t[5] / 1e6,
+    );
     let b: [f64; 5] = std::array::from_fn(|i| BIND_SPLIT[i].swap(0, Ordering::Relaxed) as f64 / frames / 1e6);
     tracing::info!(
         "bindings of draws and dispatches per frame (all threads, ms): {:.1} in all; textures picked ahead {:.1}, descriptor tables {:.1}, title memory by address {:.1}; a draw's vertex and index buffers after {:.1}",
