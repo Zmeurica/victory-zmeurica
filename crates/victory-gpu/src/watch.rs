@@ -797,15 +797,22 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     // (Those held, and no others: a range's bits found since are no reason
     // to ask about a range not held.)
     let mut written = Vec::new();
+    // View memory the guards hold (the kernel refuses it), asked about
+    // together under one take of the guards' lock ([`guard_batch`]).
+    let mut views = Vec::new();
     for (first, last) in alone {
-        if !ahead.iter().any(|&(a, b)| a <= first && last <= b)
-            && let Some(pages) = kernel_written(first, last)
-        {
-            written.extend(pages);
-            ahead.push((first, last));
+        if !ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+            if let Some(pages) = kernel_written(first, last) {
+                written.extend(pages);
+                ahead.push((first, last));
+            } else if guard_batched() && light() && PROTECTED.any(first, last) {
+                views.push((first, last));
+            }
         }
     }
     note_hot(&written);
+    let (asked, guarded) = guard_batch(&views);
+    ahead.extend(asked);
     let mut j = journal_mut();
     // A number of its own, and the one this asking stands under: between
     // the two parts another thread may have asked about a range of the
@@ -816,10 +823,60 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     for (page, parts) in written {
         j.note(page, parts, now);
     }
+    for &(page, parts) in &guarded {
+        j.note(page, parts, now);
+    }
     let ahead = merged(ahead);
     j.kept = !ahead.is_empty();
     j.ahead = ahead;
     KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
+    drop(j);
+    // Noted: what the guards made clean of it is known by its bits from now
+    // on, as `writes` does after its own asking (the ranges are still held).
+    if !guarded.is_empty() {
+        let pages: Vec<usize> = guarded.iter().map(|p| p.0).collect();
+        publish_with(&guards_timed(), &pages);
+    }
+}
+
+/// Whether a submission's one asking ([`ask_rest`]) also asks the guards
+/// about the view memory they hold, all of it under one take of their lock
+/// (`VICTORY_GUARD_BATCH=0`: each range is asked by its own refresh, as
+/// before, two or three takes each).
+///
+/// Some 250 askings a frame each took the lock two or three times, 600 to
+/// 800 takes, and waited 50 to 100 ms a frame in all for a lock held 15 to
+/// 25 ms (run of 29 November, Jason's House): on a processor full of the
+/// title's threads, each take that finds the lock held sleeps and is woken
+/// late.
+fn guard_batched() -> bool {
+    crate::toggled!("VICTORY_GUARD_BATCH")
+}
+
+/// [`guard_parts`] of each of `ranges` (page ranges), with the guards' lock
+/// taken once for all of them: the ranges asked (views still) and the
+/// pages found written, with their parts.
+fn guard_batch(ranges: &[(usize, usize)]) -> (Vec<(usize, usize)>, Vec<(usize, u16)>) {
+    let (mut asked, mut written) = (Vec::new(), Vec::new());
+    if ranges.is_empty() {
+        return (asked, written);
+    }
+    let mut batch = Some(guards_timed());
+    for &(first, last) in ranges {
+        let began = std::time::Instant::now();
+        let told = guard_parts_in(first * PAGE, last * PAGE, &mut batch);
+        GUARD_SPLIT[GS_CALLS].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        guard_spent(GS_NS, began);
+        if batch.is_none() {
+            batch = Some(guards_timed());
+        }
+        if let Some(told) = told {
+            GUARD_SPLIT[GS_WRITTEN].fetch_add(told.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            written.extend(told);
+            asked.push((first, last));
+        }
+    }
+    (asked, written)
 }
 
 /// The submission's one asking stands no longer: its refreshes are done,
@@ -1621,6 +1678,11 @@ pub(crate) fn opened_for_writing(at: usize) {
 /// An asking made blocks of `pages` clean and noted them in the journal.
 fn publish(pages: &[usize]) {
     let g = guards();
+    publish_with(&g, pages);
+}
+
+/// [`publish`], with the guards' lock held by the caller.
+fn publish_with(g: &Guards, pages: &[usize]) {
     for &page in pages {
         if (g.clean.contains(page) || g.held.contains(page)) && !unsettled(page, page + 1) {
             PUBLISHED.set(page);
@@ -2471,6 +2533,14 @@ fn guard_parts(start: usize, end: usize) -> Option<Vec<(usize, u16)>> {
 
 /// [`guard_parts`], its time counted by the caller.
 fn guard_parts_counted(start: usize, end: usize) -> Option<Vec<(usize, u16)>> {
+    guard_parts_in(start, end, &mut None)
+}
+
+/// [`guard_parts_counted`]; with `batch` holding the guards' lock (a
+/// batch of askings, [`guard_batch`]), all of it is done under that one take,
+/// Windows asked with it held, and the lock is left in `batch` at the end.
+fn guard_parts_in(start: usize, end: usize, batch: &mut Option<GuardsHeld>) -> Option<Vec<(usize, u16)>> {
+    let batched = batch.is_some();
     // A range whose first block the guards hold already (read-only by our
     // hand, or noted absent) is a view: no question to Windows. The
     // question walks the page tables to the end of the pages that share the
@@ -2484,13 +2554,16 @@ fn guard_parts_counted(start: usize, end: usize) -> Option<Vec<(usize, u16)>> {
     // of Windows: each take is a wait behind the title's faults and file
     // reads (`VICTORY_GUARD_ONE_TAKE=0` takes it anew at each step, as
     // before).
-    let one_take = crate::toggled!("VICTORY_GUARD_ONE_TAKE");
-    let mut kept: Option<GuardsHeld> = None;
+    let one_take = batched || crate::toggled!("VICTORY_GUARD_ONE_TAKE");
+    let mut kept: Option<GuardsHeld> = batch.take();
     let known = !*ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1"))
         && (PROTECTED.any(first, first + 1) || {
-            let g = guards_timed();
+            let g = match kept.take() {
+                Some(g) => g,
+                None => guards_timed(),
+            };
             let known = g.protected.contains(first) || g.absent.contains(first);
-            if known && one_take {
+            if known && one_take || batched {
                 kept = Some(g);
             }
             known
@@ -2501,6 +2574,9 @@ fn guard_parts_counted(start: usize, end: usize) -> Option<Vec<(usize, u16)>> {
         guard_spent(GS_QUERY_NS, asked);
         view
     } {
+        if batched {
+            *batch = kept;
+        }
         return None;
     }
     install();
@@ -2518,11 +2594,15 @@ fn guard_parts_counted(start: usize, end: usize) -> Option<Vec<(usize, u16)>> {
             #[cfg(feature = "diagnostics")]
             tally(3, 1);
             GUARD_SPLIT[GS_CLEAN].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if batched {
+                *batch = Some(g);
+            }
             return Some(Vec::new());
         }
         let unsure: Vec<usize> = g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect();
-        // Nothing to ask Windows: on with the lock as it is.
-        let keep = one_take && unsure.is_empty();
+        // Nothing to ask Windows: on with the lock as it is. (A batch asks
+        // Windows with it held: a few such questions a frame.)
+        let keep = batched || one_take && unsure.is_empty();
         (unsure, keep.then_some(g))
     };
     let asked = std::time::Instant::now();
@@ -2575,9 +2655,12 @@ fn guard_parts_counted(start: usize, end: usize) -> Option<Vec<(usize, u16)>> {
             protect(&mut g, from, to, &soft);
             run = None;
             // Faults of the title's wait for the lock: each block is done on
-            // its own, and looked at anew below.
-            drop(g);
-            g = guards_timed();
+            // its own, and looked at anew below. (Not in a batch: it is one
+            // take for all its askings, [`guard_batch`].)
+            if !batched {
+                drop(g);
+                g = guards_timed();
+            }
         }
         // Opened by a fault that took no lock, or another view of such a
         // block's page, and not settled yet: told as written, and left as it
@@ -2631,7 +2714,11 @@ fn guard_parts_counted(start: usize, end: usize) -> Option<Vec<(usize, u16)>> {
     if let Some((from, to)) = run {
         protect(&mut g, from, to, &soft);
     }
-    drop(g);
+    if batched {
+        *batch = Some(g);
+    } else {
+        drop(g);
+    }
     guard_spent(GS_HELD_NS, held);
     #[cfg(feature = "diagnostics")]
     crate::faultbook::note(crate::faultbook::What::Asked, first, last, written.len() as u64);
@@ -4044,6 +4131,58 @@ mod tests {
                 },
             )
         };
+    }
+
+    /// A batch of askings ([`guard_batch`]) tells what each asking alone
+    /// would: the written block of one view, nothing of a clean one, nothing
+    /// of memory that is no view; and leaves the guards' lock free.
+    #[test]
+    fn a_batch_of_askings_tells_what_each_alone_would() {
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile,
+        };
+        let map = || {
+            // SAFETY: a pagefile section of two blocks, mapped read-write.
+            unsafe {
+                let section = CreateFileMappingW(
+                    -1isize as _,
+                    std::ptr::null(),
+                    PAGE_READWRITE,
+                    0,
+                    (2 * BLOCK) as u32,
+                    std::ptr::null(),
+                );
+                assert!(!section.is_null());
+                MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 2 * BLOCK).Value as usize
+            }
+        };
+        let (one, two) = (map(), map());
+        assert!(one != 0 && two != 0);
+        assert!(guard(one, one + 2 * BLOCK).is_some());
+        assert!(guard(two, two + 2 * BLOCK).is_some());
+        // SAFETY: our view; the write faults into the handler, which opens it.
+        unsafe { ((one + BLOCK + 8) as *mut u8).write_volatile(1) };
+        let private = vec![0u8; 3 * BLOCK];
+        let mine = private.as_ptr() as usize / BLOCK + 1;
+        let ranges = [
+            (one / PAGE, one / PAGE + 2),
+            (two / PAGE, two / PAGE + 2),
+            (mine, mine + 1),
+        ];
+        let (asked, written) = guard_batch(&ranges);
+        assert_eq!(asked, ranges[..2].to_vec(), "the private memory is no view: left to `writes`");
+        assert_eq!(written, vec![(one / BLOCK + 1, WHOLE)]);
+        // The lock is free again, and the written block guarded anew.
+        assert!(GUARDS.try_lock().is_ok());
+        assert_eq!(guard_parts(one, one + 2 * BLOCK), Some(Vec::new()));
+        for view in [one, two] {
+            title_memory_unmapping(view, 2 * BLOCK);
+            // SAFETY: our view.
+            unsafe {
+                UnmapViewOfFile(windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ });
+            }
+        }
+        drop(private);
     }
 
     /// A write in a guarded block of the descriptor heaps opens its 4 KiB
