@@ -5972,6 +5972,7 @@ impl State {
             why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
             return false;
         }
+        let ei_began = std::time::Instant::now();
         // One record without a count: clamped in a batch (`batches`).
         let batch = if batches() > 0 && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
@@ -5979,6 +5980,8 @@ impl State {
         } else {
             None
         };
+        let ei_batched = std::time::Instant::now();
+        EI_SPLIT[1].fetch_add(ei_batched.duration_since(ei_began).as_nanos() as u64, Ordering::Relaxed);
         if batch.is_some() {
             self.window = None;
         }
@@ -6010,6 +6013,9 @@ impl State {
         let (bounded, at, step, clamped) = match batch.or(hit) {
             Some(hit) => hit,
             None => {
+                EI_SPLIT[6].fetch_add(1, Ordering::Relaxed);
+                let clamp_began = std::time::Instant::now();
+                let _clamp = EiSpent(2, clamp_began);
                 // A record a short step after the last window's last one
                 // (the same step as that window's, if it had one): the
                 // title walks the buffer, so the ones that step apart
@@ -6116,6 +6122,7 @@ impl State {
             joined
         };
         merge::count(verdict, joined);
+        let preparing = std::time::Instant::now();
         if !joined {
             let ran = match kind {
                 DRAW | INDEXED => self.prepare(list, kind == INDEXED),
@@ -6129,6 +6136,7 @@ impl State {
                 }
                 _ => false,
             };
+            EI_SPLIT[3].fetch_add(preparing.elapsed().as_nanos() as u64, Ordering::Relaxed);
             if !ran {
                 why("prepare failed");
                 return false;
@@ -6204,8 +6212,38 @@ impl State {
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
+        EI_SPLIT[0].fetch_add(ei_began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        EI_SPLIT[5].fetch_add(1, Ordering::Relaxed);
+        EI_SPLIT[match kind { DISPATCH => 8, MESH => 9, _ => 7 }].fetch_add(1, Ordering::Relaxed);
         true
     }
+}
+
+/// Since the last frame line, all threads: indirect executions recorded, nanoseconds:
+/// in all (from the batch on), the batch (refresh and clamp in a batch), the clamp of
+/// their own, the binding; then executions, clamps of their own, and by kind
+/// (draws, dispatches, mesh).
+pub(crate) static EI_SPLIT: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+
+/// Adds the time since its start to [`EI_SPLIT`] when dropped.
+struct EiSpent(usize, std::time::Instant);
+
+impl Drop for EiSpent {
+    fn drop(&mut self) {
+        EI_SPLIT[self.0].fetch_add(self.1.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+
+/// The frame line of [`EI_SPLIT`].
+pub(crate) fn ei_line(frames: f64) {
+    let e: [f64; 10] = std::array::from_fn(|i| EI_SPLIT[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    if e[5] == 0.0 {
+        return;
+    }
+    tracing::info!(
+        "indirect executions translated per frame (all threads): {:.0} in {:.1} ms; batch {:.1} ms, clamps of their own {:.0} in {:.1} ms, binding {:.1} ms; draws {:.0}, dispatches {:.0}, mesh {:.0}",
+        e[5], e[0] / 1e6, e[1] / 1e6, e[6], e[2] / 1e6, e[3] / 1e6, e[7], e[8], e[9],
+    );
 }
 
 /// Before something is recorded into `list` for an indirect execution (a
