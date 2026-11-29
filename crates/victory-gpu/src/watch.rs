@@ -903,6 +903,36 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// kernel just reported. `None` if the memory is not write-watched (nor,
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
+    writes_with(start, end, guarded, false)
+}
+
+/// [`writes`] of a range its caller knows to be view memory the guards took
+/// before (a host copy whose refreshes went the guards' way, `GUARDED`):
+/// the kernel is not asked first. Its write watch cannot answer for a view
+/// (`GetWriteWatch` refuses mapped memory), and the call that fails came
+/// before every guarded refresh whose blocks were open again, a written
+/// block being no longer read-only ([`PROTECTED`]). `VICTORY_VIEW_SKIP_ASK=0`:
+/// asked first, as before. If the range is no view any more (the title
+/// remapped it), the guards say so (`None`) and the caller copies it whole,
+/// as it does for any range the watch cannot answer for.
+///
+/// After kelvaroq's patch 0045 (stellarr-studio/kelvaroq, GPL-3.0): "no
+/// asking on view memory already guarded". Measured here before it
+/// (2026-11-29, RX 9070 XT, heavy frames of ~4,800 draws): 52.9 ms a frame,
+/// summed over threads, in `writes` from 1,163 refreshes, 23.3 ms copying.
+pub(crate) fn writes_view(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+    writes_with(start, end, true, view_skip_ask())
+}
+
+/// See [`writes_view`].
+fn view_skip_ask() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_SKIP_ASK").is_none_or(|v| v != "0"))
+}
+
+/// [`writes`]; `view`: the range is known to be guarded view memory, so the
+/// kernel is not asked ([`writes_view`]).
+fn writes_with(start: usize, end: usize, guarded: bool, view: bool) -> Option<(u64, Vec<(usize, u64)>)> {
     // Guarding asks Windows about the pages and protects them: a lazy view
     // is none to it yet. (Not so a view in the books alone, which is
     // guarded there: [`use_soft_views`].)
@@ -933,8 +963,9 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         return Some(known);
     }
     let mut guards_asked = false;
-    // (View memory read-only by our hand: the kernel would refuse.)
-    let refused = guarded && light() && PROTECTED.any(first, last);
+    // (View memory read-only by our hand, or known a view by the caller:
+    // the kernel would refuse, [`writes_view`].)
+    let refused = guarded && light() && (view || PROTECTED.any(first, last));
     let pages = match if refused { None } else { kernel_written(first, last) } {
         Some(pages) => pages,
         None => {
@@ -3959,6 +3990,55 @@ mod tests {
         title_memory_unmapping(at, 2 * BLOCK);
         // SAFETY: our view.
         unsafe { UnmapViewOfFile(view) };
+    }
+
+    /// A view the guards took is answered by `writes_view` as by `writes`:
+    /// a write of the title's to an open block is seen, a block not written
+    /// is not, and the block is read-only again after; a range that is no
+    /// view gets no answer from it (its caller asks `writes` then).
+    #[test]
+    fn a_known_view_is_answered_without_the_kernel() {
+        let _one = crate::watch::one_view_test();
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MapViewOfFile, UnmapViewOfFile,
+            VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        // SAFETY: a pagefile section of two blocks, mapped read-write.
+        let view = unsafe {
+            let section = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, (2 * BLOCK) as u32, std::ptr::null());
+            assert!(!section.is_null());
+            MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 2 * BLOCK)
+        };
+        let at = view.Value as usize;
+        assert_ne!(at, 0);
+        // The first refresh takes it the usual way, and guards it.
+        assert!(writes(at, at + 2 * BLOCK, true).is_some());
+        // SAFETY: our view; a write to a guarded block faults into the handler.
+        unsafe { ((at + 8) as *mut u8).write_volatile(7) };
+        assert!(writable(at) && !writable(at + BLOCK));
+        let (now, found) = writes_view(at, at + 2 * BLOCK).expect("a view");
+        assert!(found.contains(&(at / PAGE, now)), "the written block is told");
+        assert!(found.iter().all(|w| w.0 != at / PAGE + 1 || w.1 < now), "the other is not new");
+        assert!(!writable(at), "guarded again");
+        // Nothing written since: nothing new.
+        let (now, found) = writes_view(at, at + 2 * BLOCK).expect("a view");
+        assert!(found.iter().all(|w| w.1 < now));
+        title_memory_unmapping(at, 2 * BLOCK);
+        // SAFETY: our view.
+        unsafe { UnmapViewOfFile(view) };
+        // Write-watched private memory is no view: no answer here.
+        // SAFETY: a fresh reservation of ours, freed below.
+        let private = unsafe {
+            VirtualAlloc(std::ptr::null(), 2 * BLOCK, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(private, 0);
+        if light() {
+            assert!(writes_view(private, private + 2 * BLOCK).is_none());
+        }
+        assert!(writes(private, private + 2 * BLOCK, true).is_some(), "the kernel answers for it");
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(private as *mut _, 0, MEM_RELEASE) };
     }
 
     /// A hole the kernel is to write is no known hole meanwhile, nor is one

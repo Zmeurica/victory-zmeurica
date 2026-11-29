@@ -4643,8 +4643,18 @@ impl Shadow {
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
-        if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
-            if let Some((now, written)) = crate::watch::writes(from, to, true) {
+        let watched = self.watched.load(Ordering::Relaxed);
+        if watched != NOT_WATCHED {
+            // A copy known to be of view memory goes to the guards without
+            // a kernel asking that would fail (`crate::watch::writes_view`);
+            // if they cannot answer (no view there any more), the kernel is
+            // asked as before.
+            let answer = if watched == GUARDED {
+                crate::watch::writes_view(from, to).or_else(|| crate::watch::writes(from, to, true))
+            } else {
+                crate::watch::writes(from, to, true)
+            };
+            if let Some((now, written)) = answer {
                 // (A range whose blocks rest after a write has no guard now.)
                 let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
