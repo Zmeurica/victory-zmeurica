@@ -18,6 +18,23 @@ ReVIctory 11.0 / 9.2 fps. Guard counters on heavy frames: ~250 askings 64-82 ms,
 taken 600-800 times with 51-99 ms waited for it, VirtualProtect only ~2 ms, alias views ~6.5 ms.
 Next target: the guards' lock (take it once per asking, keep checks that need no lock outside it).
 
+## Where the CPU goes (29 November, evening) — NEXT SESSION STARTS HERE
+
+Frame lines added today pin it down (Jason's House, heavy frames, all threads summed):
+- List translation (`VICTORY_THIN` threads) ~440 ms/frame; ExecuteIndirect ~220-280 ms of it
+  (~6,400-8,100 a frame, mostly mesh); of those, binding the state ~200-260 ms.
+- Binding = descriptor tables ~290 ms/frame (`draw.rs` `State::tables`): tables made fresh
+  ~14,400 a frame (96k slots) ~215 ms; direct entries ~228k ~55 ms; found made in list ~12k ~22 ms;
+  `readable` ~65 ms; `make_at` ~3 ms; title slots mirrored ~12 ms. ~140 ms of "made" still
+  unexplained: last run (log after 16:57) splits it into slots taken (`host.dynamic`), title slots
+  booked, listed views (`make_listed`), constant buffers. Read that line first.
+- Fix idea: remember made tables across lists (XEN 9712f03 / 032732a: TemplateTable, 128-bit key,
+  batched CopyDescriptors: -55-78 %); tables with constant buffers are per list.
+- Guards: ~240 guard askings/frame ~110 ms (lock contention). `VICTORY_GUARD_BATCH=1` (opt-in)
+  cuts waits but no FPS. XEN `VICTORY_PORT_GUARD` (RW lock + per-block claims) is the full fix;
+  its code is on an older guards design: a rewrite of `watch.rs`, ~2.5-4.5 ms on the submit thread.
+- No-op refreshes are cheap (~14 ms). Refreshes that copy: askings ~94 ms (the guards path), copy 25 ms.
+
 ## Measured later on 29 November, and what was read
 
 - Guard lock by taker (frame line "the guards' lock per frame, by taker"): title write faults
