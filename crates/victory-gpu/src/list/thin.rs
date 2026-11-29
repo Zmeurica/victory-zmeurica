@@ -455,8 +455,13 @@ fn back_list(kind: u32) -> This {
     list
 }
 
+/// Six threads unless `VICTORY_THIN_THREADS` says (eight before): on an eight-core
+/// Ryzen 7 5800X the title's threads and ours fill every core, and the
+/// submitting thread waits for translated lists only 3-6 ms a frame. Same
+/// route, ms a frame per 1,000 draws on heavy frames (29 November): 8 threads
+/// 10.2-10.6, 6 threads 9.7-10.0, 4 threads 9.9.
 fn start() {
-    let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
+    let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(6usize).clamp(1, 32);
     for i in 0..threads {
         let worker = move || {
             crate::cores::keep_many_on_fast_cores("victory-list");
