@@ -34,7 +34,15 @@ Launch: `play --series-s --dlss off --set VICTORY_BVH_BUILDER=0 --set VICTORY_GU
 - `VICTORY_TABLE_BATCH=1` (our port of vesper's table batch, bdfcc2ac): 11.69, thin 5.96 ms per
   1,000 calls: no gain in one run, opt-in now.
 - `VICTORY_STAGING_BAR=1` (texture staging in ReBAR, bc668139): 13.29, worse: off.
-- CONTROL run at 21:24 with the plain defaults: 11.54 (it was 9.05-9.31 at 20:40-20:50): the PC
+- FOUND (21:29): the title AUTOSAVES into a new `SARC0015~...` slot and loads the newest save, so
+  every run started later in the game, not at Jason's House: that was the "slowing PC". Move
+  `SARC0015*` out of the save folder (to `data\save-backups\SARC0015-autosave-<time>`) before
+  EVERY test run. Compare runs by a linear fit of ms/frame against draws, read at 9,000 draws
+  (ms per 1,000 draws favours heavier scenes).
+- Clean-save results at 9k draws: control 90.7 ms (11.0 fps); TABLE_BATCH=1 88.6; fast build
+  (`--profile fast`, target-cpu=native) 88.5. Both within noise (11-12 s of heavy frames each):
+  keep TABLE_BATCH off, release profile. Tuning by switches is exhausted around 11 fps at 9k.
+- CONTROL run at 21:24 with the plain defaults (aged autosave!): 11.54 (it was 9.05-9.31 at 20:40-20:50): the PC
   got slower over the evening (heat?). So INDIRECT_BATCH=2 (11.64), TABLE_BATCH (11.69) and the
   fast build (10.15) were measured on a slower PC: RETEST them on a cool PC, with a control run
   right before each.
