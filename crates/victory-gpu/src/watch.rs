@@ -1715,6 +1715,23 @@ pub(crate) fn opened_for_writing(at: usize) {
 
 /// An asking made blocks of `pages` clean and noted them in the journal.
 fn publish(pages: &[usize]) {
+    // By the mirrors of the sets, without the lock (`VICTORY_PUBLISH_FREE=0`:
+    // under it, as before). A block is taken out of them (by a fault, a
+    // mapping) before its published bit is cleared: set here and read again
+    // after, a bit for a block that left them in between is taken back here,
+    // and one that leaves them after is cleared by who took it out.
+    if crate::toggled!("VICTORY_PUBLISH_FREE") {
+        let known = |page: usize| CLEAN_BITS.any(page, page + 1) || HELD_BITS.any(page, page + 1);
+        for &page in pages {
+            if known(page) && !unsettled(page, page + 1) {
+                PUBLISHED.set(page);
+                if !known(page) || BESIDE.any(page, page + 1) || unsettled(page, page + 1) {
+                    PUBLISHED.clear(page);
+                }
+            }
+        }
+        return;
+    }
     let g = guards();
     publish_with(&g, pages);
 }
@@ -1955,7 +1972,7 @@ fn guard_spent(at: usize, since: std::time::Instant) {
 /// A set of blocks, a bit each: a fault, or a look at a range of thousands of
 /// blocks, is a few words of it and no walk through a tree of every guarded
 /// block there is.
-struct Blocks(BTreeMap<usize, Box<[u64; Blocks::WORDS]>>);
+struct Blocks(BTreeMap<usize, Box<[u64; Blocks::WORDS]>>, Option<&'static Bits>);
 
 impl Blocks {
     /// The words of 4 GiB.
@@ -1963,7 +1980,13 @@ impl Blocks {
     const IN_PIECE: usize = Blocks::WORDS * 64;
 
     const fn new() -> Blocks {
-        Blocks(BTreeMap::new())
+        Blocks(BTreeMap::new(), None)
+    }
+
+    /// One whose every change is made in `mirror` too (after it, for a block
+    /// taken out: who reads the mirror without the lock sees it gone no later).
+    const fn mirrored(mirror: &'static Bits) -> Blocks {
+        Blocks(BTreeMap::new(), Some(mirror))
     }
 
     fn word(&self, word: usize) -> u64 {
@@ -1980,6 +2003,9 @@ impl Blocks {
         let word = &mut piece[block % Blocks::IN_PIECE / 64];
         let was = *word;
         *word |= 1 << (block % 64);
+        if let Some(mirror) = self.1 {
+            mirror.set(block);
+        }
         was != *word
     }
 
@@ -1991,6 +2017,9 @@ impl Blocks {
         let word = &mut piece[block % Blocks::IN_PIECE / 64];
         let was = *word;
         *word &= !(1 << (block % 64));
+        if let Some(mirror) = self.1 {
+            mirror.clear(block);
+        }
         was != *word
     }
 
@@ -2222,11 +2251,16 @@ impl Guards {
     }
 }
 
+/// [`Guards::clean`] and [`Guards::held`], readable without the guards' lock
+/// ([`publish`]).
+static CLEAN_BITS: Bits = Bits::new();
+static HELD_BITS: Bits = Bits::new();
+
 static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     protected: Blocks::new(),
-    clean: Blocks::new(),
+    clean: Blocks::mirrored(&CLEAN_BITS),
     absent: Blocks::new(),
-    held: Blocks::new(),
+    held: Blocks::mirrored(&HELD_BITS),
     foreign: BTreeSet::new(),
     kernel: Vec::new(),
     changing: Vec::new(),
