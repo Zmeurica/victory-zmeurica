@@ -375,8 +375,13 @@ impl Recording {
     /// [`translate`] of a stream, counted; whether it closed the list.
     fn translate_on(&self, back: This, stream: &[u64]) -> bool {
         let began = std::time::Instant::now();
+        // (Descriptor copies held back are made before the stream counts
+        // as translated: `crate::descriptor::host::copies_guard`.)
         #[cfg(not(test))]
-        let (calls, closed) = translate(back, stream, || self.abandoned.load(Acquire));
+        let (calls, closed) = {
+            let _batch = crate::descriptor::host::copies_guard();
+            translate(back, stream, || self.abandoned.load(Acquire))
+        };
         #[cfg(test)]
         let (calls, closed) = tests::translate(back, stream);
         STATS[0].fetch_add(calls, Relaxed);

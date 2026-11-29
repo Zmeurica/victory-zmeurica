@@ -4070,9 +4070,9 @@ impl HostHeap {
             }
             let twins = self.twins.get(index as usize).is_some();
             let emit = |made: &ListView, views: &ListViews| -> Listed {
-                self.copy_from(index, views.slot(made.at));
+                self.copy_listed(index, views.slot(made.at));
                 if made.twin && twins {
-                    self.copy_from(self.raw + index, views.slot(made.at + 1));
+                    self.copy_listed(self.raw + index, views.slot(made.at + 1));
                     self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
                 } else {
                     self.clear_twin(index);
@@ -4115,6 +4115,8 @@ impl HostHeap {
                 return None;
             }
             let twin = twinned(&view);
+            // Copies held back may read these slots ([`table_batch`]): made first.
+            copies_flush();
             let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
             let stride_word = view_stride_word(&view);
             let listed = Listed {
@@ -4129,6 +4131,19 @@ impl HostHeap {
             views.made.insert(words, entry);
             Some(result)
         })
+    }
+
+    /// [`HostHeap::copy_from`] of a list view, held back while a batch is open
+    /// ([`table_batch`]).
+    fn copy_listed(&self, to: u32, from: D3D12_CPU_DESCRIPTOR_HANDLE) {
+        if copy_batched(self.cpu(to), from) {
+            #[cfg(feature = "diagnostics")]
+            if let Some(written) = self.written.get(to as usize) {
+                written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+            }
+            return;
+        }
+        self.copy_from(to, from);
     }
 
     /// As [`HostHeap::copy_to`], from the slot `from`, which the card does not
@@ -8673,6 +8688,130 @@ fn texture_signature(view: &View) -> Option<(usize, u32, u32)> {
     let copy = crate::resource::host_copy(resource)?;
     let first = crate::resource::first_shown(resource).unwrap_or(u32::MAX);
     Some((windows::core::Interface::as_raw(&copy.texture) as usize, first, copy.base))
+}
+
+/// Whether the descriptors a thread copies into fresh tables from its list
+/// views ([`HostHeap::make_listed`]) are copied together, in one
+/// `CopyDescriptors` call per piece of a list translated
+/// ([`copies_guard`]), not one call each (`VICTORY_TABLE_BATCH=0`: one each,
+/// as before). Some 140,000 a frame (29 November). After monte-alt/vesper's
+/// `VESPER_TABLE_BATCH`.
+fn table_batch() -> bool {
+    crate::toggled!("VICTORY_TABLE_BATCH")
+}
+
+/// A thread's descriptor copies held back ([`table_batch`]): destination and
+/// source CPU handles, the source a slot of its [`ListViews`].
+#[derive(Default)]
+struct TableBatch {
+    depth: usize,
+    copies: Vec<(usize, usize)>,
+}
+
+thread_local! {
+    static TABLE_BATCH: std::cell::RefCell<TableBatch> = std::cell::RefCell::new(TableBatch::default());
+}
+
+/// Holds back the descriptor copies of this thread until dropped ([`table_batch`]).
+pub(crate) struct CopiesGuard(bool);
+
+impl Drop for CopiesGuard {
+    fn drop(&mut self) {
+        if !self.0 {
+            return;
+        }
+        let last = TABLE_BATCH.with(|b| {
+            let mut b = b.borrow_mut();
+            b.depth = b.depth.saturating_sub(1);
+            b.depth == 0
+        });
+        if last {
+            copies_flush();
+        }
+    }
+}
+
+/// Starts holding back this thread's descriptor copies ([`table_batch`]).
+pub(crate) fn copies_guard() -> CopiesGuard {
+    if !table_batch() {
+        return CopiesGuard(false);
+    }
+    TABLE_BATCH.with(|b| b.borrow_mut().depth += 1);
+    CopiesGuard(true)
+}
+
+/// A copy held back if a batch is open; whether it was.
+fn copy_batched(to: D3D12_CPU_DESCRIPTOR_HANDLE, from: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
+    TABLE_BATCH.with(|b| {
+        let mut b = b.borrow_mut();
+        if b.depth == 0 {
+            return false;
+        }
+        b.copies.push((to.ptr, from.ptr));
+        true
+    })
+}
+
+/// Makes the copies held back, in one call: destinations in order (the last
+/// copy to a slot wins), runs of neighbouring slots on either side joined.
+/// Before a source slot of the list views is written again, and at the end
+/// of a batch.
+fn copies_flush() {
+    let mut copies = TABLE_BATCH.with(|b| std::mem::take(&mut b.borrow_mut().copies));
+    if copies.is_empty() {
+        return;
+    }
+    if let Some(host) = host() {
+        static STEP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        // SAFETY: a plain query.
+        let step = *STEP.get_or_init(|| unsafe {
+            host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize
+        });
+        // (Stable: of two copies to one slot the later stays last.)
+        copies.sort_by_key(|c| c.0);
+        let mut kept: Vec<(usize, usize)> = Vec::with_capacity(copies.len());
+        for c in copies.iter().copied() {
+            match kept.last_mut() {
+                Some(last) if last.0 == c.0 => *last = c,
+                _ => kept.push(c),
+            }
+        }
+        let runs = |at: &mut dyn Iterator<Item = usize>| {
+            let (mut starts, mut sizes): (Vec<D3D12_CPU_DESCRIPTOR_HANDLE>, Vec<u32>) = (Vec::new(), Vec::new());
+            for ptr in at {
+                match (starts.last(), sizes.last_mut()) {
+                    (Some(start), Some(size)) if start.ptr + *size as usize * step == ptr => *size += 1,
+                    _ => {
+                        starts.push(D3D12_CPU_DESCRIPTOR_HANDLE { ptr });
+                        sizes.push(1);
+                    }
+                }
+            }
+            (starts, sizes)
+        };
+        let (to, to_sizes) = runs(&mut kept.iter().map(|c| c.0));
+        let (from, from_sizes) = runs(&mut kept.iter().map(|c| c.1));
+        // SAFETY: slots of our heaps and of this thread's list views; the
+        // same number of descriptors on both sides.
+        unsafe {
+            host.device.CopyDescriptors(
+                to.len() as u32,
+                to.as_ptr(),
+                Some(to_sizes.as_ptr()),
+                from.len() as u32,
+                from.as_ptr(),
+                Some(from_sizes.as_ptr()),
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            );
+        }
+    }
+    copies.clear();
+    TABLE_BATCH.with(|b| {
+        let mut b = b.borrow_mut();
+        if b.copies.capacity() < copies.capacity() {
+            b.copies = copies;
+        }
+    });
 }
 
 /// Whether a thread keeps the texture views it made for one recording for the
