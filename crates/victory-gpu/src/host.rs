@@ -92,7 +92,9 @@ fn retired_here() -> std::sync::MutexGuard<'static, std::collections::VecDeque<(
     thread_local! {
         static MINE: usize = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % RETIRE_QUEUES;
     }
-    RETIRED[MINE.with(|m| *m)].lock().unwrap_or_else(|e| e.into_inner())
+    // `VICTORY_RETIRE_SHARDS=0`: all in the first, as before.
+    let at = if crate::toggled!("VICTORY_RETIRE_SHARDS") { MINE.with(|m| *m) } else { 0 };
+    RETIRED[at].lock().unwrap_or_else(|e| e.into_inner())
 }
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
