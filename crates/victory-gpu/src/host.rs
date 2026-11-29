@@ -9182,11 +9182,6 @@ static SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::A
 /// those known to copy nothing, and those done on several threads.
 static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
-/// Since the last frame-rate line, all threads: nanoseconds in copies' refreshes
-/// ([`Batch::update`]), refreshes, those that copied nothing, bytes copied;
-/// nanoseconds telling refreshes known to copy nothing apart, refreshes so looked at.
-static REFRESH_SPLIT: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
-
 /// Since the last frame-rate line, nanoseconds of the submitting thread
 /// around its submissions ([`Host::send_late`]): after one is sent, its
 /// flight noted in the line, what settled meanwhile and the landed lists
@@ -9249,30 +9244,6 @@ impl Split {
 /// to the first number; refreshes and copies are inside the lists' steps),
 /// and its time after each sending.
 fn submit_split_line(frames: f64) {
-    let r: [f64; 6] = std::array::from_fn(|i| REFRESH_SPLIT[i].swap(0, Ordering::Relaxed) as f64 / frames);
-    if r[1] > 0.0 || r[5] > 0.0 {
-        tracing::info!(
-            "copies' refreshes per frame (all threads): {:.0} done in {:.1} ms, {:.0} of them copied nothing, {:.1} MB copied; \
-             {:.0} looked at for nothing new in {:.1} ms",
-            r[1],
-            r[0] / 1e6,
-            r[2],
-            r[3] / 1e6,
-            r[5],
-            r[4] / 1e6,
-        );
-        let u: [f64; 6] = std::array::from_fn(|i| crate::shadow::UPDATE_SPLIT[i].swap(0, Ordering::Relaxed) as f64 / frames);
-        tracing::info!(
-            "inside those refreshes (all threads): {:.0} askings of the write watch or the guards in {:.1} ms; copying what \
-             they found written ({:.0} pages) {:.1} ms; {:.1} MB copied whole (not watched) in {:.1} ms",
-            u[1],
-            u[0] / 1e6,
-            u[3],
-            u[2] / 1e6,
-            u[5] / 1e6,
-            u[4] / 1e6,
-        );
-    }
     let ms: [f64; 16] = std::array::from_fn(|i| SPLIT[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
     let f: [f64; 4] = std::array::from_fn(|i| FLUSHES[i].swap(0, Ordering::Relaxed) as f64 / frames);
     let after = AFTER_SEND.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
@@ -9326,7 +9297,6 @@ fn submit_split_line(frames: f64) {
         );
     }
     crate::watch::guard_line(frames);
-    crate::watch::writes_line(frames);
 }
 
 /// More of the preparing, per frame, for the frame-rate line (diagnostics).
@@ -9811,10 +9781,6 @@ impl Batch {
         let _one = crate::timeline::span("a copy's refresh");
         let copied = shadow.update(from, to - from);
         let us = started.elapsed().as_micros() as u64;
-        REFRESH_SPLIT[0].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        REFRESH_SPLIT[1].fetch_add(1, Ordering::Relaxed);
-        REFRESH_SPLIT[2].fetch_add(u64::from(copied == 0), Ordering::Relaxed);
-        REFRESH_SPLIT[3].fetch_add(copied as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         crate::copystat::range(from, to - from, us, 0);
         PREPARING[0].fetch_add(us, Ordering::Relaxed);
@@ -10130,7 +10096,6 @@ fn filter_few_nothing_new(
     if n == 0 {
         return 0;
     }
-    let filtering = std::time::Instant::now();
     // 0 = skip (unchanged), 1 = keep (dirty), 2 = check in journal
     let mut state = [0u8; MAX_FEW];
     let mut range = [(0usize, 0usize, false); MAX_FEW];
@@ -10157,8 +10122,6 @@ fn filter_few_nothing_new(
             }
         });
     }
-    REFRESH_SPLIT[4].fetch_add(filtering.elapsed().as_nanos() as u64, Ordering::Relaxed);
-    REFRESH_SPLIT[5].fetch_add(n as u64, Ordering::Relaxed);
     let mut idx = 0usize;
     items.retain(|_| {
         let keep = state[idx] != 0;
@@ -10187,7 +10150,6 @@ fn flush_chunk_light(
         let mut cand_len = 0usize;
         let mut skipped = 0u64;
 
-        let filtering = std::time::Instant::now();
         // Pass 1: bits first, before taking the journal read lock.
         for idx in pos..end {
             let (shadow, rfrom, rto) = &refreshes[idx];
@@ -10219,8 +10181,6 @@ fn flush_chunk_light(
             });
         }
 
-        REFRESH_SPLIT[4].fetch_add(filtering.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        REFRESH_SPLIT[5].fetch_add((end - pos) as u64, Ordering::Relaxed);
         if skipped > 0 {
             FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
         }

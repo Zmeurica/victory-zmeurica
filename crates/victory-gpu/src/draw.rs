@@ -2177,7 +2177,6 @@ impl State {
             return false;
         }
         self.livery_probe(p);
-        let _after = BindSpent(4, std::time::Instant::now());
         let l = &list.list;
         // Vertex buffers the input layout reads.
         let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
@@ -2262,14 +2261,11 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let l = &list.list;
-        let _bind = BindSpent(0, std::time::Instant::now());
         if !compute {
             crate::shading::drawn(self.shading_rate);
         }
         // Textures picked by index, before anything asks for them.
-        let early = std::time::Instant::now();
         self.early_textures(list, p, compute);
-        BIND_SPLIT[1].fetch_add(early.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if crate::host::walls_trace() {
             self.walls_census(p, compute);
         }
@@ -2392,9 +2388,7 @@ impl State {
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
-            let tabling = std::time::Instant::now();
             let made = self.tables(list, &t.tables, compute, &reach);
-            BIND_SPLIT[2].fetch_add(tabling.elapsed().as_nanos() as u64, Ordering::Relaxed);
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
@@ -2417,7 +2411,6 @@ impl State {
                 } else {
                     crate::memory::Use::Reads
                 };
-                let _memory = BindSpent(3, std::time::Instant::now());
                 let Some(ready) = self.memory_ready(list, t, compute, use_) else {
                     once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
                     return false;
@@ -5195,7 +5188,6 @@ impl State {
         reach: &[(u8, u32)],
     ) -> Few<(u8, u32), 16> {
         let mut fresh = [0u64; 4];
-        let snap_began = std::time::Instant::now();
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
             let slot = group.slot;
@@ -5211,23 +5203,18 @@ impl State {
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
             }
         }
-        TBL_SPLIT[0].fetch_add(snap_began.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        let direct_began = std::time::Instant::now();
         for &(g, e) in &plan.direct {
             let group = &plan.groups[g];
             if !selected_slot(&fresh, group.slot) {
                 self.table_entry(list, &group.entries[e], compute);
             }
         }
-        TBL_SPLIT[1].fetch_add(direct_began.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        TBL_SPLIT[2].fetch_add(plan.direct.len() as u64, Ordering::Relaxed);
         let mut made = Few::default();
         for group in &plan.groups {
             let slot = group.slot;
             if !selected_slot(&fresh, slot) {
                 continue;
             }
-            let group_began = std::time::Instant::now();
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
                 continue;
             };
@@ -5302,7 +5289,6 @@ impl State {
             }
             if let Some(known) = self.fresh_tables.get_mut(&key) {
                 crate::host::slot_stats::cache(crate::host::slot_stats::HAD, n);
-                let _hit = TblSpent(3, 4, group_began);
                 let first = known.first;
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
@@ -5329,7 +5315,7 @@ impl State {
                         {
                             let k = u.table_offset_dwords / 8;
                             host.texture_slot_tabled(title + k, true);
-                            { let mirroring = std::time::Instant::now(); host.mirror_after(list, title + k, table + u64::from(k) * 32); TBL_SPLIT[11].fetch_add(mirroring.elapsed().as_nanos() as u64, Ordering::Relaxed); }
+                            host.mirror_after(list, title + k, table + u64::from(k) * 32);
                         }
                     }
                 }
@@ -5354,17 +5340,12 @@ impl State {
                 made.push((slot, first * 32));
                 continue;
             }
-            let _make = TblSpent(5, 7, group_began);
-            TBL_SPLIT[6].fetch_add(u64::from(n), Ordering::Relaxed);
-            let allocating = std::time::Instant::now();
             let Some(first) = host.dynamic(n).or_else(|| crate::host::wait_for_slots(|| host.dynamic(n))) else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
                 made.push((slot, u32::MAX));
                 continue;
             };
-            TBL_SPLIT[12].fetch_add(allocating.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            let booking = std::time::Instant::now();
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new(), told: FreshTable::told_by(reader.plan) });
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, host.id(), first, n));
@@ -5382,7 +5363,6 @@ impl State {
                     host.slot_tabled(title + k);
                 }
             }
-            TBL_SPLIT[13].fetch_add(booking.elapsed().as_nanos() as u64, Ordering::Relaxed);
             let list_views = crate::descriptor::host::list_views();
             if self.recording == 0 {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -5393,7 +5373,6 @@ impl State {
             // used-resource list names (descriptor arrays).
             for k in 0..n {
                 let index = first + k;
-                let slot_began = std::time::Instant::now();
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
                 if list_views
@@ -5435,20 +5414,17 @@ impl State {
                         listed.tabled = Some((title + k, kind.is_some()));
                         host.texture_slot_tabled(title + k, kind.is_some());
                         if kind.is_some() {
-                            { let mirroring = std::time::Instant::now(); host.mirror_after(list, title + k, table + u64::from(k) * 32); TBL_SPLIT[11].fetch_add(mirroring.elapsed().as_nanos() as u64, Ordering::Relaxed); }
+                            host.mirror_after(list, title + k, table + u64::from(k) * 32);
                         }
                     }
                     if was != (listed.ready, listed.tabled) {
                         crate::descriptor::host::note_listed(recording, words, listed);
                     }
-                    TBL_SPLIT[14].fetch_add(slot_began.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                    TBL_SPLIT[15].fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
                 let used = group.entry(k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
-                        let _constant = TblSpent(16, 17, slot_began);
                         if let Some((buffer, gpu)) = list.place_constant(address as usize, size as usize) {
                             host.constant_at(index, &buffer, gpu, size);
                             continue;
@@ -5462,9 +5438,7 @@ impl State {
                         host.constant_at(index, &buffer, gpu, size);
                     }
                     Some(view) => {
-                        let making = std::time::Instant::now();
                         host.make_at(index, &view);
-                        TBL_SPLIT[10].fetch_add(making.elapsed().as_nanos() as u64, Ordering::Relaxed);
                         let kind = used.map(|u| u.kind).or_else(|| {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
                         });
@@ -5481,7 +5455,7 @@ impl State {
                         {
                             host.texture_slot_tabled(title + k, kind.is_some());
                             if kind.is_some() {
-                                { let mirroring = std::time::Instant::now(); host.mirror_after(list, title + k, table + u64::from(k) * 32); TBL_SPLIT[11].fetch_add(mirroring.elapsed().as_nanos() as u64, Ordering::Relaxed); }
+                                host.mirror_after(list, title + k, table + u64::from(k) * 32);
                             }
                         }
                     }
@@ -5998,7 +5972,6 @@ impl State {
             why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
             return false;
         }
-        let ei_began = std::time::Instant::now();
         // One record without a count: clamped in a batch (`batches`).
         let batch = if batches() > 0 && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
@@ -6006,8 +5979,6 @@ impl State {
         } else {
             None
         };
-        let ei_batched = std::time::Instant::now();
-        EI_SPLIT[1].fetch_add(ei_batched.duration_since(ei_began).as_nanos() as u64, Ordering::Relaxed);
         if batch.is_some() {
             self.window = None;
         }
@@ -6039,9 +6010,6 @@ impl State {
         let (bounded, at, step, clamped) = match batch.or(hit) {
             Some(hit) => hit,
             None => {
-                EI_SPLIT[6].fetch_add(1, Ordering::Relaxed);
-                let clamp_began = std::time::Instant::now();
-                let _clamp = EiSpent(2, clamp_began);
                 // A record a short step after the last window's last one
                 // (the same step as that window's, if it had one): the
                 // title walks the buffer, so the ones that step apart
@@ -6148,7 +6116,6 @@ impl State {
             joined
         };
         merge::count(verdict, joined);
-        let preparing = std::time::Instant::now();
         if !joined {
             let ran = match kind {
                 DRAW | INDEXED => self.prepare(list, kind == INDEXED),
@@ -6162,7 +6129,6 @@ impl State {
                 }
                 _ => false,
             };
-            EI_SPLIT[3].fetch_add(preparing.elapsed().as_nanos() as u64, Ordering::Relaxed);
             if !ran {
                 why("prepare failed");
                 return false;
@@ -6238,83 +6204,8 @@ impl State {
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
-        EI_SPLIT[0].fetch_add(ei_began.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        EI_SPLIT[5].fetch_add(1, Ordering::Relaxed);
-        EI_SPLIT[match kind { DISPATCH => 8, MESH => 9, _ => 7 }].fetch_add(1, Ordering::Relaxed);
         true
     }
-}
-
-/// Since the last frame line, all threads: indirect executions recorded, nanoseconds:
-/// in all (from the batch on), the batch (refresh and clamp in a batch), the clamp of
-/// their own, the binding; then executions, clamps of their own, and by kind
-/// (draws, dispatches, mesh).
-pub(crate) static EI_SPLIT: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
-
-/// Adds the time since its start to [`EI_SPLIT`] when dropped.
-struct EiSpent(usize, std::time::Instant);
-
-impl Drop for EiSpent {
-    fn drop(&mut self) {
-        EI_SPLIT[self.0].fetch_add(self.1.elapsed().as_nanos() as u64, Ordering::Relaxed);
-    }
-}
-
-/// Since the last frame line, all threads, nanoseconds: binding a draw's or
-/// dispatch's state in all ([`State::bind`]), textures picked ahead, descriptor
-/// tables, title memory by address, and a draw's vertex and index buffers after.
-pub(crate) static BIND_SPLIT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
-
-/// Adds the time since its start to [`BIND_SPLIT`] when dropped.
-struct BindSpent(usize, std::time::Instant);
-
-impl Drop for BindSpent {
-    fn drop(&mut self) {
-        BIND_SPLIT[self.0].fetch_add(self.1.elapsed().as_nanos() as u64, Ordering::Relaxed);
-    }
-}
-
-/// Since the last frame line, all threads: descriptor tables of draws and
-/// dispatches ([`State::tables`]): nanoseconds looking at which need a copy,
-/// nanoseconds and entries made directly, nanoseconds and tables found made in
-/// the list, nanoseconds of tables made, their slots, those tables.
-pub(crate) static TBL_SPLIT: [std::sync::atomic::AtomicU64; 18] = [const { std::sync::atomic::AtomicU64::new(0) }; 18];
-
-/// Adds the time since its start to [`TBL_SPLIT`] and one to a count when dropped.
-struct TblSpent(usize, usize, std::time::Instant);
-
-impl Drop for TblSpent {
-    fn drop(&mut self) {
-        TBL_SPLIT[self.0].fetch_add(self.2.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        TBL_SPLIT[self.1].fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-/// The frame line of [`EI_SPLIT`].
-pub(crate) fn ei_line(frames: f64) {
-    let e: [f64; 10] = std::array::from_fn(|i| EI_SPLIT[i].swap(0, Ordering::Relaxed) as f64 / frames);
-    let t: [f64; 18] = std::array::from_fn(|i| TBL_SPLIT[i].swap(0, Ordering::Relaxed) as f64 / frames);
-    let lv: [f64; 4] = std::array::from_fn(|i| crate::descriptor::host::LV_SPLIT[i].swap(0, Ordering::Relaxed) as f64 / frames);
-    tracing::info!(
-        "listed views per frame (all threads): make_listed {:.1} ms in all; copying {:.0} descriptors {:.1} ms; keeping their resources {:.1} ms",
-        lv[3] / 1e6, lv[2], lv[0] / 1e6, lv[1] / 1e6,
-    );
-    tracing::info!(
-        "descriptor tables per frame (all threads): looking at which need a copy {:.1} ms; entries made directly {:.0} in {:.1} ms; tables found made in the list {:.0} in {:.1} ms; tables made {:.0} ({:.0} slots) in {:.1} ms; of all that: views made ready for reading {:.0} in {:.1} ms, views made anew {:.1} ms, title slots mirrored {:.1} ms; in tables made: slots taken {:.1} ms, the title's slots booked {:.1} ms, views from the list's own {:.0} in {:.1} ms, constant buffers {:.0} in {:.1} ms",
-        t[0] / 1e6, t[2], t[1] / 1e6, t[4], t[3] / 1e6, t[7], t[6], t[5] / 1e6, t[9], t[8] / 1e6, t[10] / 1e6, t[11] / 1e6, t[12] / 1e6, t[13] / 1e6, t[15], t[14] / 1e6, t[17], t[16] / 1e6,
-    );
-    let b: [f64; 5] = std::array::from_fn(|i| BIND_SPLIT[i].swap(0, Ordering::Relaxed) as f64 / frames / 1e6);
-    tracing::info!(
-        "bindings of draws and dispatches per frame (all threads, ms): {:.1} in all; textures picked ahead {:.1}, descriptor tables {:.1}, title memory by address {:.1}; a draw's vertex and index buffers after {:.1}",
-        b[0], b[1], b[2], b[3], b[4],
-    );
-    if e[5] == 0.0 {
-        return;
-    }
-    tracing::info!(
-        "indirect executions translated per frame (all threads): {:.0} in {:.1} ms; batch {:.1} ms, clamps of their own {:.0} in {:.1} ms, binding {:.1} ms; draws {:.0}, dispatches {:.0}, mesh {:.0}",
-        e[5], e[0] / 1e6, e[1] / 1e6, e[6], e[2] / 1e6, e[3] / 1e6, e[7], e[8], e[9],
-    );
 }
 
 /// Before something is recorded into `list` for an indirect execution (a
@@ -6671,7 +6562,6 @@ fn records_hash(table: u64, n: u32) -> u64 {
 }
 
 fn readable(list: &HostList, kind: ResourceType, view: &View) {
-    let _readable = TblSpent(8, 9, std::time::Instant::now());
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);

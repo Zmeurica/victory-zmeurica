@@ -1028,32 +1028,6 @@ fn view_skip_ask() -> bool {
 /// [`writes`]; `view`: the range is known to be guarded view memory, so the
 /// kernel is not asked ([`writes_view`]).
 fn writes_with(start: usize, end: usize, guarded: bool, view: bool) -> Option<(u64, Vec<(usize, u64)>)> {
-    let began = std::time::Instant::now();
-    let mut path = 0;
-    let answer = writes_by(start, end, guarded, view, &mut path);
-    WRITES_SPLIT[path * 2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    WRITES_SPLIT[path * 2 + 1].fetch_add(began.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-    answer
-}
-
-/// Since the last frame line, all threads: [`writes`] by the way it was answered
-/// (count, nanoseconds): from the submission's asking, by the bits, from the
-/// asking after holding the range, by the kernel, by the guards, not at all;
-/// then nanoseconds waiting to hold the range.
-static WRITES_SPLIT: [std::sync::atomic::AtomicU64; 13] = [const { std::sync::atomic::AtomicU64::new(0) }; 13];
-
-/// The frame line of [`WRITES_SPLIT`].
-pub(crate) fn writes_line(frames: f64) {
-    use std::sync::atomic::Ordering::Relaxed;
-    let w: [f64; 13] = std::array::from_fn(|i| WRITES_SPLIT[i].swap(0, Relaxed) as f64 / frames);
-    let ms = |i: usize| w[i] / 1e6;
-    tracing::info!(
-        "write askings per frame (all threads, count / ms): from the submission's asking {:.0} / {:.1}, by the bits {:.0} / {:.1}, \n         from the asking after holding the range {:.0} / {:.1}, by the kernel {:.0} / {:.1}, by the guards {:.0} / {:.1}, \n         not watched {:.0} / {:.1}; {:.1} ms waiting to hold ranges",
-        w[0], ms(1), w[2], ms(3), w[4], ms(5), w[6], ms(7), w[8], ms(9), w[10], ms(11), ms(12),
-    );
-}
-
-fn writes_by(start: usize, end: usize, guarded: bool, view: bool, path: &mut usize) -> Option<(u64, Vec<(usize, u64)>)> {
     // Guarding asks Windows about the pages and protects them: a lazy view
     // is none to it yet. (Not so a view in the books alone, which is
     // guarded there: [`use_soft_views`].)
@@ -1065,7 +1039,6 @@ fn writes_by(start: usize, end: usize, guarded: bool, view: bool, path: &mut usi
     // Asked ahead with the submission's other ranges: the journal has it.
     let ahead = |j: &Journal| ahead_covers(&j.ahead, first, last).then(|| (j.ahead_asked, of(j)));
     if let Some(known) = ahead(&journal()) {
-        *path = 0;
         return Some(known);
     }
     // Read-only since an asking noted it: the bits first, then the journal.
@@ -1075,20 +1048,15 @@ fn writes_by(start: usize, end: usize, guarded: bool, view: bool, path: &mut usi
             tally(2, 1);
             crate::faultbook::note(crate::faultbook::What::Known, first, last, 0);
         }
-        *path = 1;
         let j = journal();
         return Some((next_asking(), of(&j)));
     }
     // Asked, and the answer noted, with the range held: nothing else asks
     // about any of it in between.
-    let holding = std::time::Instant::now();
     let _range = Asking::hold(first, last);
-    WRITES_SPLIT[12].fetch_add(holding.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     if let Some(known) = ahead(&journal()) {
-        *path = 2;
         return Some(known);
     }
-    *path = 3;
     let mut guards_asked = false;
     // (View memory read-only by our hand, or known a view by the caller:
     // the kernel would refuse, [`writes_view`].)
@@ -1098,10 +1066,8 @@ fn writes_by(start: usize, end: usize, guarded: bool, view: bool, path: &mut usi
         None => {
             guards_asked = true;
             if !guarded {
-                *path = 5;
                 return None;
             }
-            *path = 4;
             #[cfg(feature = "diagnostics")]
             let guarding = std::time::Instant::now();
             let written = guard_parts(first * PAGE, last * PAGE);

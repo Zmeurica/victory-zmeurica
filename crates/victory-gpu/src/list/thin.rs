@@ -504,7 +504,6 @@ pub(crate) fn line(frames: f64) {
     if !wanted() || !on() {
         return;
     }
-    by_op_line(frames);
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
     tracing::info!(
         "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; bake draws translated at the call {:.2} ({:.0} since the last line), the title waited {:.2} ms a frame before them (VICTORY_THIN_BAKE={})",
@@ -873,49 +872,10 @@ extern "system" fn copy_texture_region_x(
 /// Makes the calls of a stream on `list`: how many, and whether the last one
 /// closed it. Once `left` says so only what must not be lost is done.
 fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
-    let mut last: Option<(u64, std::time::Instant)> = None;
-    let answer = translate_timed(list, stream, left, &mut last);
-    if let Some((op, at)) = last {
-        op_spent(op, at);
-    }
-    answer
-}
-
-/// Since the last frame line: per kind of call (by its number), the calls
-/// translated and their nanoseconds (all threads).
-static BY_OP: [[AtomicU64; 2]; 64] = [const { [const { AtomicU64::new(0) }; 2] }; 64];
-
-fn op_spent(op: u64, at: std::time::Instant) {
-    let k = (op as usize).min(63);
-    BY_OP[k][0].fetch_add(1, Relaxed);
-    BY_OP[k][1].fetch_add(at.elapsed().as_nanos() as u64, Relaxed);
-}
-
-/// The frame line of [`BY_OP`]: the kinds of call that took longest.
-pub(crate) fn by_op_line(frames: f64) {
-    let mut kinds: Vec<(usize, f64, f64)> = BY_OP
-        .iter()
-        .enumerate()
-        .map(|(k, c)| (k, c[0].swap(0, Relaxed) as f64 / frames, c[1].swap(0, Relaxed) as f64 / frames / 1e6))
-        .filter(|k| k.1 > 0.0)
-        .collect();
-    if kinds.is_empty() {
-        return;
-    }
-    kinds.sort_by(|a, b| b.2.total_cmp(&a.2));
-    let top: Vec<String> = kinds.iter().take(10).map(|(k, n, ms)| format!("op {k} {n:.0}x {ms:.1} ms")).collect();
-    tracing::info!("list calls translated per frame by kind (all threads; ops: plain first, then reset 0+END...): {}", top.join("; "));
-}
-
-fn translate_timed(list: This, stream: &[u64], left: impl Fn() -> bool, last: &mut Option<(u64, std::time::Instant)>) -> (u64, bool) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = left();
     while i < stream.len() {
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
-        let now = std::time::Instant::now();
-        if let Some((was, at)) = last.replace((op, now)) {
-            op_spent(was, at);
-        }
         let w = &stream[i + 1..i + 1 + len];
         i += 1 + len;
         calls += 1;

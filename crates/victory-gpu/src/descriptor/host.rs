@@ -4051,7 +4051,6 @@ impl HostHeap {
     /// ([`ListViews`]). What is known of the record in this recording;
     /// `None` (the slot is not made): not a view kept so.
     pub(crate) fn make_listed(&self, recording: u64, words: [u32; 3], index: u32) -> Option<Listed> {
-        let _whole = LvSpent(std::time::Instant::now());
         if self.sampler {
             return None;
         }
@@ -4071,7 +4070,6 @@ impl HostHeap {
             }
             let twins = self.twins.get(index as usize).is_some();
             let emit = |made: &ListView, views: &ListViews| -> Listed {
-                let copying = std::time::Instant::now();
                 self.copy_from(index, views.slot(made.at));
                 if made.twin && twins {
                     self.copy_from(self.raw + index, views.slot(made.at + 1));
@@ -4080,11 +4078,7 @@ impl HostHeap {
                     self.clear_twin(index);
                 }
                 self.write_stride(index, made.stride_word);
-                let keeping = std::time::Instant::now();
-                LV_SPLIT[0].fetch_add(keeping.duration_since(copying).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                 self.keep_ref(index, made.kept.as_ref());
-                LV_SPLIT[1].fetch_add(keeping.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-                LV_SPLIT[2].fetch_add(1 + u64::from(made.twin && twins), std::sync::atomic::Ordering::Relaxed);
                 made.listed
             };
             // Made for another recording of this frame: a texture view whose
@@ -8701,19 +8695,6 @@ fn views_for_frame() -> bool {
 /// frame waits for last (timeline waits-2: 24 of 65 ms). Here a list makes a
 /// view once, as it makes a table once (`crate::draw::State::tables`), and
 /// copies its descriptor.
-/// Since the last frame line, all threads: nanoseconds copying listed views into
-/// slots ([`HostHeap::make_listed`]), nanoseconds keeping their resources, the
-/// descriptors copied, nanoseconds of make_listed in all.
-pub(crate) static LV_SPLIT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
-
-struct LvSpent(std::time::Instant);
-
-impl Drop for LvSpent {
-    fn drop(&mut self) {
-        LV_SPLIT[3].fetch_add(self.0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
 struct ListViews {
     recording: u64,
     heap: ID3D12DescriptorHeap,
