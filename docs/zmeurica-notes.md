@@ -18,6 +18,22 @@ ReVIctory 11.0 / 9.2 fps. Guard counters on heavy frames: ~250 askings 64-82 ms,
 taken 600-800 times with 51-99 ms waited for it, VirtualProtect only ~2 ms, alias views ~6.5 ms.
 Next target: the guards' lock (take it once per asking, keep checks that need no lock outside it).
 
+## Tuning results, 29 November night (test route, ms a frame per 1,000 draws on frames > 5k draws)
+
+Launch: `play --series-s --dlss off --set VICTORY_BVH_BUILDER=0 --set VICTORY_GUARD_PARTS=4`
+(now WITHOUT `VICTORY_FAULT_UNLOCKED=0`: unlocked faults are the code default and measured fine).
+- afternoon build fe0b7373: 10.8 | one-page fault ask (Neo 0fb1e38): 10.2 | lock-free publish: 10.6
+- 6 list threads (default now): 9.7-10.0 (8: 10.2-10.6, 4: 9.9)
+- + 8 refresh helpers (default now, n/2): 9.26 | + pinning widened: 9.05 (the title asks 0xffff
+  already on this PC: the hook changes nothing here)
+- `VICTORY_CARD_AWAKE=0`: 10.61, worse on this AMD card (Neo gained on NVIDIA): keep it on.
+- `VICTORY_FAULT_UNLOCKED=1`: 9.31 on a long run, 12.8 fps at 6-9k, 10.9 at >=9k (best fps).
+- `cargo build --profile fast` + `target-cpu=native` (12 min): thin -4 % a call, frame 10.15: no
+  clear gain in one run; not adopted yet.
+- To port next (from monte-alt/vesper, tuned on 5800X3D + 9070 XT, same code base renamed VESPER_*):
+  `VESPER_TABLE_BATCH` (descriptor/host.rs: one CopyDescriptors per table from a staging heap),
+  persistent LIST_VIEWS (32768 slots, free list), `INDIRECT_BATCH=2`, `VESPER_REBAR_STAGING`.
+
 ## Lesson of 29 November, late evening: timers in hot paths cost ~30 ms a frame
 
 Per-call `Instant::now` timers in list translation, `readable`, descriptor tables, make_listed,
