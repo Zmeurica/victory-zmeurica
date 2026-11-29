@@ -18,6 +18,25 @@ ReVIctory 11.0 / 9.2 fps. Guard counters on heavy frames: ~250 askings 64-82 ms,
 taken 600-800 times with 51-99 ms waited for it, VirtualProtect only ~2 ms, alias views ~6.5 ms.
 Next target: the guards' lock (take it once per asking, keep checks that need no lock outside it).
 
+## Next big ports (sized on 29 November night; sources cloned under the session scratchpad r/ve, r/br)
+
+1. Shared guards lock (vesper/XEN `PORT_GUARD`, vesper `crates/vesper-gpu/src/watch.rs` ~1680-3100):
+   GUARDS as RwLock, the sets as atomic words (our `Blocks` already mirrors clean/held into `Bits`:
+   aa4121f4), per-block claims (`BUSY`, `Claims`: faults wait in block order, a refresh only
+   try-claims and leaves what it cannot claim written), `guard_shared` + `protect_claimed`, `VIEWS`
+   bits so view memory is never asked of the kernel. Vesper's watch.rs differs from ours by ~4,700
+   diff lines: it has no `GUARD_PARTS` (`parted`), no unlocked faults' `OPENING`/`TOLD`/`settle`,
+   no soft views. So it is a re-implementation in ours, not a merge. Our remaining cost: askings
+   wait 30-56 ms a frame for the lock (site `guard_parts_in`, ~80-180 takes) with unlocked faults on.
+   Expected: a few ms of the submitting thread (XEN: 2.5-4.5 ms), risk: stale textures if a claim
+   rule is wrong. Needs its own tests (copy vesper's PORT_GUARD_IN_TEST cases).
+2. Descriptor marks (`PORT_DESCRIPTORS`, vesper `port_descriptors.rs` 798 lines + loader
+   `descriptor_sites.rs` 318 lines that patch six stores in the title at +0x4d9efd0 / +0x4eec8e0,
+   + `descriptor.rs` sync_heaps changes ~200 lines): removes the heap-sync thread's 15-16 ms a frame
+   page scan; the submitting thread waits for heap records only 0.2-3 ms, so mostly CPU freed.
+   Check first that our dump's bytes at those sites match vesper's (same build?).
+3. Persistent list views across frames (vesper f8fa30f: 32768 slots, free list, idle sweep).
+
 ## Tuning results, 29 November night (test route, ms a frame per 1,000 draws on frames > 5k draws)
 
 Launch: `play --series-s --dlss off --set VICTORY_BVH_BUILDER=0 --set VICTORY_GUARD_PARTS=4`
