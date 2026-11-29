@@ -3621,6 +3621,13 @@ impl Shadow {
         watched != NOT_WATCHED && (watched != GUARDED || !crate::watch::light())
     }
 
+    /// Whether the copy's refreshes go the guards' way (view memory): a
+    /// submission asks the guards about its ranges together
+    /// ([`crate::watch::ask_views`]).
+    pub(crate) fn guarded_view(&self) -> bool {
+        self.watched.load(Ordering::Relaxed) == GUARDED && crate::watch::light()
+    }
+
     /// The copy's own number (see the field).
     pub(crate) fn id(&self) -> u64 {
         self.id

@@ -799,20 +799,15 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     let mut written = Vec::new();
     // View memory the guards hold (the kernel refuses it), asked about
     // together under one take of the guards' lock ([`guard_batch`]).
-    let mut views = Vec::new();
     for (first, last) in alone {
-        if !ahead.iter().any(|&(a, b)| a <= first && last <= b) {
-            if let Some(pages) = kernel_written(first, last) {
-                written.extend(pages);
-                ahead.push((first, last));
-            } else if guard_batched() && light() && PROTECTED.any(first, last) {
-                views.push((first, last));
-            }
+        if !ahead.iter().any(|&(a, b)| a <= first && last <= b)
+            && let Some(pages) = kernel_written(first, last)
+        {
+            written.extend(pages);
+            ahead.push((first, last));
         }
     }
     note_hot(&written);
-    let (asked, guarded) = guard_batch(&views);
-    ahead.extend(asked);
     let mut j = journal_mut();
     // A number of its own, and the one this asking stands under: between
     // the two parts another thread may have asked about a range of the
@@ -823,25 +818,65 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     for (page, parts) in written {
         j.note(page, parts, now);
     }
-    for &(page, parts) in &guarded {
-        j.note(page, parts, now);
-    }
     let ahead = merged(ahead);
     j.kept = !ahead.is_empty();
     j.ahead = ahead;
     KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
-    drop(j);
+}
+
+/// After a submission's one asking ([`ask_once`]): the view memory it
+/// refreshes (`ranges`, addresses), which the kernel cannot answer for,
+/// asked of the guards together ([`guard_batch`]) and joined to the asking
+/// that stands, so that its refreshes answer from the journal as the
+/// others do. Ranges known by their bits, or not guarded, are left to
+/// `writes`.
+pub(crate) fn ask_views(ranges: &[(usize, usize)]) {
+    if !once() || !light() || ranges.is_empty() {
+        return;
+    }
+    let ahead = journal().ahead.clone();
+    let views: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter(|&&(start, end)| start < end && !published(start, end))
+        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .filter(|&(first, last)| PROTECTED.any(first, last) && !ahead_covers(&ahead, first, last))
+        .collect();
+    if views.is_empty() {
+        return;
+    }
+    // Held, as a refresh's own asking holds its range, until the answers
+    // are in the journal and the guarded blocks published.
+    let _held = Askings::hold_or_all(merged(views.clone()));
+    let (asked, guarded) = guard_batch(&views);
+    if asked.is_empty() {
+        return;
+    }
+    {
+        let mut j = journal_mut();
+        // A number of its own, as the second part of an asking takes
+        // ([`ask_rest`]).
+        let now = next_asking();
+        j.ahead_asked = now;
+        for &(page, parts) in &guarded {
+            j.note(page, parts, now);
+        }
+        let mut all = std::mem::take(&mut j.ahead);
+        all.extend(asked);
+        j.ahead = merged(all);
+        j.kept = !j.ahead.is_empty();
+        KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
+    }
     // Noted: what the guards made clean of it is known by its bits from now
-    // on, as `writes` does after its own asking (the ranges are still held).
+    // on, as `writes` does after its own asking.
     if !guarded.is_empty() {
         let pages: Vec<usize> = guarded.iter().map(|p| p.0).collect();
         publish_with(&guards_timed(), &pages);
     }
 }
 
-/// Whether a submission's one asking ([`ask_rest`]) also asks the guards
-/// about the view memory they hold, all of it under one take of their lock
-/// (`VICTORY_GUARD_BATCH=0`: each range is asked by its own refresh, as
+/// Whether a submission asks the guards about the view memory it refreshes
+/// all together, under one take of their lock ([`ask_views`];
+/// `VICTORY_GUARD_BATCH=0`: each range is asked by its own refresh, as
 /// before, two or three takes each).
 ///
 /// Some 250 askings a frame each took the lock two or three times, 600 to
@@ -849,7 +884,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
 /// 25 ms (run of 29 November, Jason's House): on a processor full of the
 /// title's threads, each take that finds the lock held sleeps and is woken
 /// late.
-fn guard_batched() -> bool {
+pub(crate) fn guard_batched() -> bool {
     crate::toggled!("VICTORY_GUARD_BATCH")
 }
 

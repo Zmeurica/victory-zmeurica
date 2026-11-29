@@ -6840,6 +6840,13 @@ impl Host {
                 }
                 None => crate::watch::ask_once(&batch.ranges),
             }
+            // The view memory it refreshes, asked of the guards together
+            // under one take of their lock (`VICTORY_GUARD_BATCH`).
+            if crate::watch::guard_batched() {
+                let views: Vec<(usize, usize)> =
+                    batch.spans.iter().filter(|s| s.0.guarded_view()).map(|s| (s.1, s.2)).collect();
+                crate::watch::ask_views(&views);
+            }
             split.part(0);
             stage.next("submit: title bytes under flights' writes");
             // Behind flights: the title wrote memory that a flight's shaders
