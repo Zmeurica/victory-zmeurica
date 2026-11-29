@@ -8696,8 +8696,11 @@ fn texture_signature(view: &View) -> Option<(usize, u32, u32)> {
 /// ([`copies_guard`]), not one call each (`VICTORY_TABLE_BATCH=0`: one each,
 /// as before). Some 140,000 a frame (29 November). After monte-alt/vesper's
 /// `VESPER_TABLE_BATCH`.
+/// Off by default (`=1` turns it on): one run on the test route gave 11.7 ms a
+/// frame per 1,000 draws against 9.1-9.3 without it, translation 5.96 ms per
+/// 1,000 list calls against 5.7-5.9.
 fn table_batch() -> bool {
-    crate::toggled!("VICTORY_TABLE_BATCH")
+    crate::asked_for!("VICTORY_TABLE_BATCH")
 }
 
 /// A thread's descriptor copies held back ([`table_batch`]): destination and
