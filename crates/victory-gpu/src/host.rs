@@ -9244,6 +9244,17 @@ fn submit_split_line(frames: f64) {
             r[5],
             r[4] / 1e6,
         );
+        let u: [f64; 6] = std::array::from_fn(|i| crate::shadow::UPDATE_SPLIT[i].swap(0, Ordering::Relaxed) as f64 / frames);
+        tracing::info!(
+            "inside those refreshes (all threads): {:.0} askings of the write watch or the guards in {:.1} ms; copying what \
+             they found written ({:.0} pages) {:.1} ms; {:.1} MB copied whole (not watched) in {:.1} ms",
+            u[1],
+            u[0] / 1e6,
+            u[3],
+            u[2] / 1e6,
+            u[5] / 1e6,
+            u[4] / 1e6,
+        );
     }
     let ms: [f64; 16] = std::array::from_fn(|i| SPLIT[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
     let f: [f64; 4] = std::array::from_fn(|i| FLUSHES[i].swap(0, Ordering::Relaxed) as f64 / frames);

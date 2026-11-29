@@ -3580,6 +3580,12 @@ unsafe impl Send for Shadow {}
 // SAFETY: as above.
 unsafe impl Sync for Shadow {}
 
+/// Since the last frame line, all threads: nanoseconds asking the write watch or
+/// the guards in refreshes, those askings; nanoseconds copying what they found
+/// written (`Shadow::copy_stale`), pages found written; nanoseconds copying
+/// ranges whole (not watched), their bytes.
+pub(crate) static UPDATE_SPLIT: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
 impl Shadow {
     /// The host GPU address of a title address inside the buffer.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
@@ -4652,6 +4658,7 @@ impl Shadow {
     fn update_free(&self, from: usize, to: usize) -> usize {
         let watched = self.watched.load(Ordering::Relaxed);
         if watched != NOT_WATCHED {
+            let asking = std::time::Instant::now();
             // A copy known to be of view memory goes to the guards without
             // a kernel asking that would fail (`crate::watch::writes_view`);
             // if they cannot answer (no view there any more), the kernel is
@@ -4661,11 +4668,16 @@ impl Shadow {
             } else {
                 crate::watch::writes(from, to, true)
             };
+            UPDATE_SPLIT[0].fetch_add(asking.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            UPDATE_SPLIT[1].fetch_add(1, Ordering::Relaxed);
             if let Some((now, written)) = answer {
                 // (A range whose blocks rest after a write has no guard now.)
                 let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
+                let staling = std::time::Instant::now();
                 let copied = self.copy_stale(from, to, now, &written);
+                UPDATE_SPLIT[2].fetch_add(staling.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                UPDATE_SPLIT[3].fetch_add(written.len() as u64, Ordering::Relaxed);
                 self.refresh_check(from, to);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -4679,9 +4691,12 @@ impl Shadow {
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
+        let whole = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         self.copy(from, to);
+        UPDATE_SPLIT[4].fetch_add(whole.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        UPDATE_SPLIT[5].fetch_add((to - from) as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
         to - from
