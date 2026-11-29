@@ -438,6 +438,73 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
     unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
 }
 
+/// `GROUP_AFFINITY`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GroupAffinity {
+    pub mask: usize,
+    pub group: u16,
+    pub reserved: [u16; 3],
+}
+
+mod affinity_host {
+    use super::GroupAffinity;
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub(super) fn SetThreadGroupAffinity(thread: *mut c_void, affinity: *const GroupAffinity, previous: *mut GroupAffinity) -> i32;
+        pub(super) fn GetProcessAffinityMask(process: *mut c_void, mask: *mut usize, system: *mut usize) -> i32;
+        pub(super) fn GetCurrentProcess() -> *mut c_void;
+    }
+}
+
+/// Whether the title's own pinning of its threads to processors is widened to
+/// all of this PC's (`VICTORY_UNPIN_AFFINITY=0`: as the title asks).
+///
+/// The title pins its workers as on the console, to processors 0 to 7 (of
+/// eight cores it has seven): on a PC with two logical processors a core
+/// (a Ryzen 7 5800X: sixteen) those are four cores and their siblings, where
+/// the title's busy workers queue behind one another while half the cores
+/// serve only our threads. (After RAZDA4A-XEN c1a7b23,
+/// `VICTORY_STAGE3_UNPIN_AFFINITY`.)
+fn unpin_affinity() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UNPIN_AFFINITY").is_none_or(|v| v != "0"))
+}
+
+/// [`unpin_affinity`]: the title's pinning as asked, or widened.
+pub extern "system" fn SetThreadGroupAffinity(
+    thread: *mut c_void,
+    affinity: *const GroupAffinity,
+    previous: *mut GroupAffinity,
+) -> i32 {
+    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if !unpin_affinity() || affinity.is_null() {
+        // SAFETY: as the title passes them.
+        return unsafe { affinity_host::SetThreadGroupAffinity(thread, affinity, previous) };
+    }
+    // SAFETY: non-null, from the title.
+    let asked = unsafe { *affinity };
+    let (mut all, mut system) = (0usize, 0usize);
+    // SAFETY: our own process; out pointers to locals.
+    let known = unsafe { affinity_host::GetProcessAffinityMask(affinity_host::GetCurrentProcess(), &mut all, &mut system) } != 0;
+    if !known || all == 0 {
+        // SAFETY: as the title passes them.
+        return unsafe { affinity_host::SetThreadGroupAffinity(thread, affinity, previous) };
+    }
+    if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+        tracing::info!(
+            asked = format_args!("{:#x}", asked.mask),
+            group = asked.group,
+            given = format_args!("{all:#x}"),
+            "the title pins a thread: widened to every processor (VICTORY_UNPIN_AFFINITY=0: as asked)"
+        );
+    }
+    let widened = GroupAffinity { mask: all, group: 0, reserved: [0; 3] };
+    // SAFETY: a valid affinity; the title's own out pointer.
+    unsafe { affinity_host::SetThreadGroupAffinity(thread, &raw const widened, previous) }
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "kernel",
@@ -446,6 +513,7 @@ pub(crate) fn module() -> HleModule {
             "kernelbase.dll",
             "api-ms-win-core-libraryloader-*",
             "api-ms-win-core-processthreads-*",
+            "api-ms-win-core-processtopology-*",
             "api-ms-win-core-debug-*",
             "api-ms-win-core-errorhandling-*",
             "api-ms-win-crt-runtime-*",
@@ -473,6 +541,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
             hle_export!(SetThreadPriority),
+            hle_export!(SetThreadGroupAffinity),
         ],
     }
 }
