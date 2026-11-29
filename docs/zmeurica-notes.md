@@ -33,6 +33,11 @@ Launch: `play --series-s --dlss off --set VICTORY_BVH_BUILDER=0 --set VICTORY_GU
 - `VICTORY_INDIRECT_BATCH=2`: 11.64, worse: keep 1.
 - `VICTORY_TABLE_BATCH=1` (our port of vesper's table batch, bdfcc2ac): 11.69, thin 5.96 ms per
   1,000 calls: no gain in one run, opt-in now.
+- `VICTORY_STAGING_BAR=1` (texture staging in ReBAR, bc668139): 13.29, worse: off.
+- CONTROL run at 21:24 with the plain defaults: 11.54 (it was 9.05-9.31 at 20:40-20:50): the PC
+  got slower over the evening (heat?). So INDIRECT_BATCH=2 (11.64), TABLE_BATCH (11.69) and the
+  fast build (10.15) were measured on a slower PC: RETEST them on a cool PC, with a control run
+  right before each.
 - Run-to-run noise on this route is about ±1 ms per 1,000 draws: one run per variant is not
   enough for changes under ~10 %. Next time: two runs each, or a fixed standing spot.
 - To port next (from monte-alt/vesper, tuned on 5800X3D + 9070 XT, same code base renamed VESPER_*):
