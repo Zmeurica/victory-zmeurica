@@ -6294,6 +6294,11 @@ impl Drop for TblSpent {
 pub(crate) fn ei_line(frames: f64) {
     let e: [f64; 10] = std::array::from_fn(|i| EI_SPLIT[i].swap(0, Ordering::Relaxed) as f64 / frames);
     let t: [f64; 18] = std::array::from_fn(|i| TBL_SPLIT[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let lv: [f64; 4] = std::array::from_fn(|i| crate::descriptor::host::LV_SPLIT[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    tracing::info!(
+        "listed views per frame (all threads): make_listed {:.1} ms in all; copying {:.0} descriptors {:.1} ms; keeping their resources {:.1} ms",
+        lv[3] / 1e6, lv[2], lv[0] / 1e6, lv[1] / 1e6,
+    );
     tracing::info!(
         "descriptor tables per frame (all threads): looking at which need a copy {:.1} ms; entries made directly {:.0} in {:.1} ms; tables found made in the list {:.0} in {:.1} ms; tables made {:.0} ({:.0} slots) in {:.1} ms; of all that: views made ready for reading {:.0} in {:.1} ms, views made anew {:.1} ms, title slots mirrored {:.1} ms; in tables made: slots taken {:.1} ms, the title's slots booked {:.1} ms, views from the list's own {:.0} in {:.1} ms, constant buffers {:.0} in {:.1} ms",
         t[0] / 1e6, t[2], t[1] / 1e6, t[4], t[3] / 1e6, t[7], t[6], t[5] / 1e6, t[9], t[8] / 1e6, t[10] / 1e6, t[11] / 1e6, t[12] / 1e6, t[13] / 1e6, t[15], t[14] / 1e6, t[17], t[16] / 1e6,
