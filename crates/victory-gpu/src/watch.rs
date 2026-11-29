@@ -3805,6 +3805,11 @@ mod tests {
     /// block opens whole.
     #[test]
     fn heap_blocks_open_by_the_part() {
+        // Parts are the locked faults' alone, and the unlocked ones are the
+        // default here (`VICTORY_FAULT_UNLOCKED=0` runs this).
+        if unlocked() {
+            return;
+        }
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile,
         };
