@@ -67,6 +67,8 @@ pub mod list;
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]
+pub mod port_descriptors;
+#[cfg(windows)]
 mod picked;
 #[cfg(windows)]
 mod pool;

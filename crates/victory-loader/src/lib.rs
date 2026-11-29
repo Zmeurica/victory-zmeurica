@@ -25,6 +25,8 @@
 pub mod callhook;
 #[cfg(windows)]
 mod console_insn;
+#[cfg(windows)]
+pub mod descriptor_sites;
 mod crash;
 pub mod frame_rate;
 pub mod prepare;
