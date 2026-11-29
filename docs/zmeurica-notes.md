@@ -18,6 +18,16 @@ ReVIctory 11.0 / 9.2 fps. Guard counters on heavy frames: ~250 askings 64-82 ms,
 taken 600-800 times with 51-99 ms waited for it, VirtualProtect only ~2 ms, alias views ~6.5 ms.
 Next target: the guards' lock (take it once per asking, keep checks that need no lock outside it).
 
+## Lesson of 29 November, late evening: timers in hot paths cost ~30 ms a frame
+
+Per-call `Instant::now` timers in list translation, `readable`, descriptor tables, make_listed,
+etc. (hundreds of thousands a frame) slowed the 6-9k draws from 11.2 to ~8.5 fps (A/B against the
+afternoon build fe0b7373 in `target-baseline`, same route). They were reverted (356133e3). Any new
+profiling must sample (1 call in N) or be behind a switch that is off in normal runs.
+After the revert, with the retire queues per thread and `VICTORY_LIST_VIEWS_FRAME` (both kept):
+6-9k 10.3 fps, >=9k 9.6, thin translation 392 ms (was ~440): within noise of the baseline.
+Test route: veranda, through the house to the other side, back out on the veranda, look at the street.
+
 ## Where the CPU goes (29 November, evening) — NEXT SESSION STARTS HERE
 
 Frame lines added today pin it down (Jason's House, heavy frames, all threads summed):
