@@ -3,6 +3,21 @@
 Read this first in a new session. It is what was found and decided while porting
 the Xbox Series build to an AMD PC, and where the work stands.
 
+## One branch now (29 November 2026, later)
+
+The only working branch is `zmeurica`: it is what was `try-perf-prs` (below), plus upstream's
+native mouse aiming / vehicle controls (`2f0b541b`) and keyboard prompts (`fea7bb3c`), both on by
+default (`VICTORY_NATIVE_MOUSE=0` / `VICTORY_PROMPTS=gamepad` turn them off). `main` stays the
+untouched upstream copy. The other branches were deleted; kept as tags: `backup/zmeurica-upstream-rebuild`
+(the old `zmeurica`, rebuilt on new upstream: slower, commit-limit OOM on this PC), `backup/pr-1556`,
+`backup/pr-1853` (already ported). `merge-nvidia-main` is an ancestor of `zmeurica`. Where the notes
+below say `try-perf-prs`, read `zmeurica`.
+
+Same-save measurement (Jason's House, RT off): this branch 6-9k draws 11.9 fps (84 ms), ≥9k 10.0 fps;
+ReVIctory 11.0 / 9.2 fps. Guard counters on heavy frames: ~250 askings 64-82 ms, the guards' lock
+taken 600-800 times with 51-99 ms waited for it, VirtualProtect only ~2 ms, alias views ~6.5 ms.
+Next target: the guards' lock (take it once per asking, keep checks that need no lock outside it).
+
 ## Update, 29 November 2026 (on the AMD PC itself)
 
 Repo now at `C:\CHESTII\GTA 6\github-zmeurica`, game at `C:\CHESTII\GTA 6\GTA.6.Recomp-InsaneRamZes\Game`
