@@ -101,8 +101,55 @@ pub(crate) fn other_threads() -> Vec<u32> {
 /// only while its context is read and unwound into a buffer allocated
 /// beforehand (it may hold the heap lock).
 pub fn dump_stacks() {
+    eprint!("{}", stacks_text());
+}
+
+/// Watches for a stall: once the title has begun `from` frames, if `frames`
+/// stays the same for `after` seconds, every thread's stack (frames of
+/// victory.exe and the system's modules only: [`walk_ours_only`]) is
+/// appended to `file`, once a stall, with the time and the frame.
+///
+/// Why: in the first minute after a save loads (Jason's house, the scripted
+/// scene `SFH_HRT_IG5_REPLACE_STEPS` streaming in) the title sometimes stops
+/// drawing for some 30 s and then ends itself on purpose (a store of
+/// 0x4d8bd421 to address 0, its fatal-error path), in this fork and in
+/// others (30 November: three runs here, eikkapine/victory-amd once). Its
+/// dump shows only its own code; which call of ours a thread waits in is
+/// what this writes down.
+pub fn watch_stalls(frames: fn() -> u64, file: std::path::PathBuf, from: u64, after: u64) {
+    let _ = std::thread::Builder::new().name("victory-stall-watch".into()).spawn(move || {
+        let (mut last, mut since, mut told) = (0u64, std::time::Instant::now(), false);
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let now = frames();
+            if now != last {
+                (last, since, told) = (now, std::time::Instant::now(), false);
+                continue;
+            }
+            if told || now < from || since.elapsed().as_secs() < after {
+                continue;
+            }
+            told = true;
+            walk_ours_only();
+            let text = stacks_text();
+            let when = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            let head = format!("\n=== stall: no frame for {after} s at frame {now} (unix {when})\n");
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&file) {
+                let _ = f.write_all(head.as_bytes());
+                let _ = f.write_all(text.as_bytes());
+            }
+            eprintln!("VIctory: no frame for {after} s; every thread's stack is in {}", file.display());
+        }
+    });
+}
+
+/// Every other thread's stack, as [`dump_stacks`] prints it.
+fn stacks_text() -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
     let ids = other_threads();
-    eprintln!("VIctory: stacks of {} threads", ids.len());
+    let _ = writeln!(out, "VIctory: stacks of {} threads", ids.len());
     for id in ids {
         // SAFETY: opens a thread of our own process.
         let thread = unsafe {
@@ -116,17 +163,19 @@ pub fn dump_stacks() {
             continue;
         }
         let (frames, (priority, base, affinity)) = frames_of(thread);
-        eprintln!(
+        let _ = writeln!(
+            out,
             "  thread {id} \"{}\" start {} priority {priority} (base {base}) affinity {affinity:#x}",
             name_of(thread),
             locate(start_of(thread))
         );
         for (i, pc) in frames.into_iter().enumerate() {
-            eprintln!("    #{i:<2} {}", locate(pc as usize));
+            let _ = writeln!(out, "    #{i:<2} {}", locate(pc as usize));
         }
         // SAFETY: we opened it.
         unsafe { CloseHandle(thread) };
     }
+    out
 }
 
 /// The thread's frames and its current and base scheduling priority (0-31).
@@ -270,7 +319,7 @@ fn ours_only() -> bool {
 }
 
 /// From here on [`frames_of`] walks only this executable's frames.
-pub(crate) fn walk_ours_only() {
+pub fn walk_ours_only() {
     crate::crash::own_image();
     OURS_ONLY.store(true, std::sync::atomic::Ordering::Relaxed);
 }
