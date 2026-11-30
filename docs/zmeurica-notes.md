@@ -342,6 +342,17 @@ The large fix is to keep title memory on the card and copy back only pages the C
   process holding it (a graphics driver restart freed nothing); the next run died with
   "memory allocation failed" (error 1455). Check commit before and after one run after a
   restart: if each run leaves gigabytes behind, that is a bug of ours to fix first.
+  **Found and fixed (157c6c0a):** after a restart each run left ~4 GB of commit (other than
+  processes) behind. A probe (16 SEC_COMMIT sections of 64 MiB, process ended) showed
+  `OpenExistingHeapFromFileMapping` leaks the whole section's commit, released heap or not;
+  opening the same section through a mapped view by address (`OpenExistingHeapFromAddress1`)
+  leaks nothing. The pool's ~63 sections are now opened that way (`VICTORY_SECTION_VIEW=0`:
+  as before). Run after it: commit other than processes 17,039 MB before, 17,036 after.
+- Card buffers of one recording pooled (c112013f, `VICTORY_UAV_POOL`): placed constants
+  ~4 a frame taken again, none made new. The ~12,000 other `uav_buffer` waits a run are
+  `victory-ahead` making 64 KiB buffers ahead on its own low-priority thread (by design).
+- **Run of 30 November 15:00 (evict every 4 s + UAV pool + section view): 59.7 ms at 7,500
+  draws, 65.1 at 9,000 (48 points)**, against 63.7 / 68.8 for ports 1+2 alone; no crash.
 
 ## Open problems
 
