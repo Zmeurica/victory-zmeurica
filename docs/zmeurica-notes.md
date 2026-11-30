@@ -35,6 +35,10 @@ Next target: the guards' lock (take it once per asking, keep checks that need no
    + `descriptor.rs` sync_heaps changes ~200 lines): removes the heap-sync thread's 15-16 ms a frame
    page scan; the submitting thread waits for heap records only 0.2-3 ms, so mostly CPU freed.
    Check first that our dump's bytes at those sites match vesper's (same build?).
+   DONE 84002613 (opt-in): all six sites patched on this dump; ~38k-113k slots a frame told by
+   marks, taking ~0.4-1.2 ms; the fallback finds ~30 view records a frame no store told of (vesper's
+   memcpy hook, not ported, catches some). Run 22:59 at 9k draws: 90.6 ms against 90.7 for the
+   control: no FPS gain (the heap sync is off the critical path). Kept off by default.
 3. Persistent list views across frames (vesper f8fa30f: 32768 slots, free list, idle sweep).
 
 ## Tuning results, 29 November night (test route, ms a frame per 1,000 draws on frames > 5k draws)
