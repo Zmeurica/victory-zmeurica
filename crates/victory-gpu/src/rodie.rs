@@ -20,11 +20,15 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_RODIE_TRACE").is_some_and(|v| v == "1"))
 }
 
-/// A creation site: the module's base and the offset into it.
+/// A creation site: the title image's first two return addresses on the
+/// stack (offsets into it), past any other module's frames (a shared helper
+/// that every buffer is made through, `+0x6dd8b` in the first run, says
+/// nothing of the allocator behind it).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Site {
     module: usize,
     offset: usize,
+    then: usize,
 }
 
 /// Title buffers by the start of their memory: the end and the site.
@@ -46,11 +50,12 @@ fn title_site() -> Option<Site> {
         GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW,
         GetModuleHandleW,
     };
-    // SAFETY: the handle of this process's executable.
-    let own = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
-    let mut frames = [std::ptr::null_mut(); 24];
+    let _ = GetModuleHandleW;
+    let title = title_image();
+    let mut frames = [std::ptr::null_mut(); 32];
     // SAFETY: room for the frames asked for.
     let n = unsafe { RtlCaptureStackBackTrace(1, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) };
+    let mut found_first: Option<usize> = None;
     for &frame in &frames[..usize::from(n)] {
         let mut module = std::ptr::null_mut();
         // SAFETY: looks up the module holding the address, no reference taken.
@@ -61,15 +66,43 @@ fn title_site() -> Option<Site> {
                 &mut module,
             )
         };
-        if found == 0 {
+        if found == 0 || Some(module as usize) != title {
             continue;
         }
-        let module = module as usize;
-        if module != own {
-            return Some(Site { module, offset: frame as usize - module });
+        let offset = frame as usize - module as usize;
+        match found_first {
+            None => found_first = Some(offset),
+            Some(first) => return Some(Site { module: module as usize, offset: first, then: offset }),
         }
     }
-    None
+    found_first.zip(title).map(|(offset, module)| Site { module, offset, then: 0 })
+}
+
+/// The title's image: the module whose file name starts `victory-image`
+/// (the title's executable as mapped here), found once.
+#[cfg(windows)]
+fn title_image() -> Option<usize> {
+    static AT: OnceLock<Option<usize>> = OnceLock::new();
+    *AT.get_or_init(|| {
+        use windows_sys::Win32::System::ProcessStatus::{EnumProcessModules, GetModuleBaseNameW};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut modules = vec![std::ptr::null_mut(); 1024];
+        let mut needed = 0u32;
+        // SAFETY: this process; the buffer's size in bytes is passed.
+        let ok = unsafe {
+            EnumProcessModules(GetCurrentProcess(), modules.as_mut_ptr(), (modules.len() * size_of::<usize>()) as u32, &mut needed)
+        };
+        if ok == 0 {
+            return None;
+        }
+        let n = (needed as usize / size_of::<usize>()).min(modules.len());
+        modules[..n].iter().copied().find(|&m| {
+            let mut name = [0u16; 260];
+            // SAFETY: a module of this process; the buffer's length is passed.
+            let len = unsafe { GetModuleBaseNameW(GetCurrentProcess(), m, name.as_mut_ptr(), name.len() as u32) };
+            String::from_utf16_lossy(&name[..len as usize]).to_ascii_lowercase().starts_with("victory-image")
+        }).map(|m| m as usize)
+    })
 }
 
 #[cfg(not(windows))]
@@ -136,8 +169,9 @@ pub(crate) fn line(frames: f64) {
         .filter(|(_, v)| v[1] > 0)
         .map(|(s, v)| {
             format!(
-                "+{:#x} {:.2} MB in {:.0} refreshes ({} buffers, {} MB made)",
+                "+{:#x} <- +{:#x} {:.2} MB in {:.0} refreshes ({} buffers, {} MB made)",
                 s.offset,
+                s.then,
                 v[1] as f64 / frames / 1048576.0,
                 v[0] as f64 / frames,
                 v[2],
@@ -158,7 +192,7 @@ pub(crate) fn line(frames: f64) {
 mod tests {
     #[test]
     fn copies_are_counted_to_the_buffer_they_lie_in() {
-        let site = super::Site { module: 1, offset: 0x1234 };
+        let site = super::Site { module: 1, offset: 0x1234, then: 0 };
         super::BUFFERS.lock().unwrap().insert(0x1000, (0x2000, site));
         let found = {
             let b = super::BUFFERS.lock().unwrap();
