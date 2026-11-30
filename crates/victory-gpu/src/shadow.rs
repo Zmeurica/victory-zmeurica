@@ -2597,6 +2597,58 @@ pub(crate) static ECHO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// protection bit), as `[start, end)` ([`title_memory_write_combined`]).
 static WRITE_COMBINED: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
 
+/// What the title asked each region of its memory to be, by protection
+/// ([`title_memory_kind`]): first byte, past the last, kind ([`KIND_WC`]...).
+static KINDS: RwLock<Vec<(u64, u64, u8)>> = RwLock::new(Vec::new());
+/// Not known (no region of the title's asked for it).
+pub(crate) const KIND_NONE: u8 = 0;
+/// Write-combined (0x400): the CPU writes it, does not read it; the GPU reads it.
+pub(crate) const KIND_WC: u8 = 1;
+/// Cached and reached by the GPU (GPU bits 0x800-0x40000, no 0x400): both read it.
+pub(crate) const KIND_SHARED: u8 = 2;
+/// Cached, no GPU bits: the CPU's alone, as the title says.
+pub(crate) const KIND_CPU: u8 = 3;
+
+/// The title asked `[at, at + len)` to be of the console's `protect`ion: kept
+/// by kind, to tell which memory the CPU reads and which only the GPU does.
+pub fn title_memory_kind(at: usize, len: usize, protect: u32) {
+    if len == 0 {
+        return;
+    }
+    let kind = if protect & 0x400 != 0 {
+        KIND_WC
+    } else if protect & 0x3_f800 != 0 {
+        KIND_SHARED
+    } else {
+        KIND_CPU
+    };
+    let mut all = KINDS.write().unwrap_or_else(|e| e.into_inner());
+    let (at, end) = (at as u64, at.saturating_add(len) as u64);
+    all.retain(|&(from, to, _)| to <= at || from >= end);
+    let i = all.partition_point(|r| r.0 < at);
+    all.insert(i, (at, end, kind));
+}
+
+/// The kind of title memory `at` lies in ([`title_memory_kind`]).
+pub(crate) fn kind_of(at: u64) -> u8 {
+    let all = KINDS.read().unwrap_or_else(|e| e.into_inner());
+    let i = all.partition_point(|r| r.0 <= at);
+    i.checked_sub(1).and_then(|i| all.get(i)).filter(|r| at < r.1).map_or(KIND_NONE, |r| r.2)
+}
+
+/// Since the last frame line, by kind ([`KIND_NONE`]...): refreshes that
+/// copied, their bytes, and those the guards answered (view memory).
+pub(crate) static BY_KIND: [[AtomicU64; 3]; 4] = [const { [const { AtomicU64::new(0) }; 3] }; 4];
+
+/// The frame line of [`BY_KIND`].
+pub(crate) fn by_kind_line(frames: f64) {
+    let k: [[f64; 3]; 4] = std::array::from_fn(|i| std::array::from_fn(|j| BY_KIND[i][j].swap(0, Ordering::Relaxed) as f64 / frames));
+    tracing::info!(
+        "refreshes by the kind of title memory, per frame (refreshes, MB, by the guards): unknown {:.0} / {:.1} / {:.0}; write-combined {:.0} / {:.1} / {:.0}; shared cached {:.0} / {:.1} / {:.0}; CPU-only {:.0} / {:.1} / {:.0}",
+        k[0][0], k[0][1] / 1e6, k[0][2], k[1][0], k[1][1] / 1e6, k[1][2], k[2][0], k[2][1] / 1e6, k[2][2], k[3][0], k[3][1] / 1e6, k[3][2],
+    );
+}
+
 /// The title asked for `[at, at + len)` write-combined: its CPU writes the
 /// memory and does not read it (reads of such memory are uncached on the
 /// console, the GDK's read-back memory is cacheable).
@@ -4670,6 +4722,12 @@ impl Shadow {
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
                 let copied = self.copy_stale(from, to, now, &written);
                 self.refresh_check(from, to);
+                if copied > 0 {
+                    let kind = usize::from(kind_of(from as u64));
+                    BY_KIND[kind][0].fetch_add(1, Ordering::Relaxed);
+                    BY_KIND[kind][1].fetch_add(copied as u64, Ordering::Relaxed);
+                    BY_KIND[kind][2].fetch_add(u64::from(watched == GUARDED), Ordering::Relaxed);
+                }
                 #[cfg(feature = "diagnostics")]
                 {
                     use crate::copystat::{C, add};

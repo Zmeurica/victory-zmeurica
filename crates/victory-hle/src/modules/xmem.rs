@@ -194,6 +194,9 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && constrained && kind & MEM_COMMIT == 0 && flags & ADDRESS_32BIT != 0 {
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
     }
+    if !at.is_null() {
+        victory_gpu::title_memory_kind(at as usize, size, asked);
+    }
     note_protection(asked, kind, flags, at as usize, size);
     at
 }
