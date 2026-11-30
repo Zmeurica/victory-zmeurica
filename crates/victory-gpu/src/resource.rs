@@ -3159,8 +3159,13 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
         std::env::var("VICTORY_SLOT_EVICT_EVERY_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4000)
     });
     static LAST_LOOK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    // Over the high line the look runs at every sweep, as before: with the
+    // card full a look every 4 s let go too little (run of 1 December
+    // 00:01: 14,339 MB in use against a line of 12,900 after eight minutes
+    // of play and driving, then frames of a second as the card paged).
+    let urgent = used > budget / 100 * high;
     let last = LAST_LOOK.load(Relaxed);
-    if last != 0 && now_ms < last + every {
+    if !urgent && last != 0 && now_ms < last + every {
         return;
     }
     LAST_LOOK.store(now_ms, Relaxed);
