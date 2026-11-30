@@ -285,6 +285,15 @@ Profile of 30 November (diag build, `target\profiles\route.txt`, ~8,000-9,000 dr
   but glass objects get a white aura on and around them. With `VICTORY_LATE_WAIT=0` as well:
   111.5 ms and the glass still wrong, so not the late wait. Level 3 stays off; cause unknown
   (suspects: buffers shaders write, or what reads them through the card copies' paths).
+- Ruled out since: the kind filter (`VICTORY_INPLACE_KINDS`, wc by default) changes nothing,
+  all 3,364 placed buffers were write-combined already; letting go placed buffers shaders write
+  (`VICTORY_INPLACE_WRITTEN_OUT`) let go none: shaders declare no writes into them. 68.7 ms at
+  7,780 draws, glass (clock, microwave, aquarium) with blocky white reflections, **worse when
+  the camera moves**. Likely: per-frame data (view matrices, frame constants) in a ring the
+  title rewrites once our fences tell it the frame is done, while the card has not run that
+  frame yet (translation and the submitting thread lag behind); a copy froze the bytes at
+  submission, in place does not. Fix needs fences the title waits on to follow the card's
+  real completion for memory in place, or rings detected and kept as copies.
 
 This is the unified-memory cost: the layer keeps title memory in sync between RAM and VRAM.
 The large fix is to keep title memory on the card and copy back only pages the CPU touches.
