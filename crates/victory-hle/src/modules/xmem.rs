@@ -411,6 +411,9 @@ struct Section {
     window: std::sync::OnceLock<usize>,
     /// A bit per page: committed, as far as [`Section::window`] asked.
     committed: Box<[std::sync::atomic::AtomicU64]>,
+    /// Made with `SEC_COMMIT` ([`pool_in_place`]): every page is committed
+    /// from the start, and nothing is committed page by page.
+    whole: bool,
 }
 
 impl Section {
@@ -450,7 +453,7 @@ impl Section {
             if run == 0 {
                 continue; // another worker committed it meanwhile
             }
-            if !commit(base + page * PAGE, run * PAGE) {
+            if !self.whole && !commit(base + page * PAGE, run * PAGE) {
                 return None;
             }
             for p in page..page + run {
@@ -475,7 +478,7 @@ impl Section {
                 word.load(Ordering::Acquire) & bit != 0
             })
         };
-        if lean() && done() {
+        if self.whole || lean() && done() {
             return true;
         }
         if !counted(Call::Commit, || commit(base, len)) {
@@ -742,6 +745,37 @@ fn section_chunk(n: usize) -> usize {
     if *PAGES == 0 { n } else { *PAGES }
 }
 
+/// Whether the title's physical pages are made so that the GPU side can use
+/// them in place (`VICTORY_INPLACE_POOL=1`; off by default; from
+/// MTrv0/VIctory-AMD-UM): sections committed whole, of [`pool_chunk`] pages
+/// at most. `victory-gpu` reads the same switch (`inplace::pool`), and
+/// `VICTORY_INPLACE` says what is then placed.
+///
+/// What it costs: the whole pool counts against the host's commit limit
+/// from the start (6.1 GiB for this title; a section the host cannot commit
+/// is made reserved, as before, and stays a copy), and a section the GPU
+/// side opens is locked into the PC's memory whole (measured there on an RX
+/// 9070 XT: 512 MiB in 34 ms).
+fn pool_in_place() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_INPLACE_POOL").is_some_and(|v| v == "1"));
+    *ON && !on_wine()
+}
+
+/// The pages of one section with [`pool_in_place`]
+/// (`VICTORY_INPLACE_POOL_MB`, 64; at most 2048): a section the GPU side
+/// opens is locked whole and counts whole as the PC's memory shared with the
+/// card, whatever of it is used (AMD-UM run inplace-2: at 1024, seven
+/// sections, 6.2 GB, opened for 0.8 GB of windows in place filled that
+/// account and the host gave no more buffers). What the title maps across
+/// two sections is scattered pages to the GPU side, and stays a copy.
+fn pool_chunk() -> usize {
+    static PAGES: LazyLock<usize> = LazyLock::new(|| {
+        let mb = std::env::var("VICTORY_INPLACE_POOL_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(64);
+        mb.clamp(1, 2048) * (1 << 20) / PAGE
+    });
+    *PAGES
+}
+
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
 pub extern "system" fn XMemAllocatePhysicalPages(
     flags: u64,
@@ -762,26 +796,37 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // (`commit`): the title asks for 6.1 GiB at once, which a busy host
     // often cannot commit (error 1450).
     let mut sections: Vec<Arc<Section>> = Vec::new();
-    let chunk = section_chunk(n);
+    // With [`pool_in_place`]: sections of [`pool_chunk`] pages, each
+    // committed whole, which is what the host opens as a heap.
+    let chunk = if pool_in_place() { pool_chunk() } else { section_chunk(n) };
     let mut left = n;
     while left > 0 {
         let pages_here = left.min(chunk.max(1));
         let bytes = pages_here * PAGE;
-        // SAFETY: plain section creation.
-        let handle = unsafe {
-            CreateFileMappingW(
-                INVALID_HANDLE_VALUE,
-                std::ptr::null(),
-                // Under Wine a committed section is a sparse file, free until
-                // touched, and committing a reserved one page by page costs a
-                // wineserver request each that scans every range committed so
-                // far: commit it whole there.
-                PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
-                (bytes as u64 >> 32) as u32,
-                bytes as u32,
-                std::ptr::null(),
-            )
+        let make = |kind: u32| {
+            // SAFETY: plain section creation.
+            unsafe {
+                CreateFileMappingW(
+                    INVALID_HANDLE_VALUE,
+                    std::ptr::null(),
+                    PAGE_READWRITE | kind,
+                    (bytes as u64 >> 32) as u32,
+                    bytes as u32,
+                    std::ptr::null(),
+                )
+            }
         };
+        // Under Wine a committed section is a sparse file, free until
+        // touched, and committing a reserved one page by page costs a
+        // wineserver request each that scans every range committed so
+        // far: commit it whole there.
+        let mut whole = on_wine() || pool_in_place();
+        let mut handle = make(if whole { SEC_COMMIT } else { SEC_RESERVE });
+        if handle.is_null() && whole && !on_wine() {
+            tracing::warn!(pages_here, error = %std::io::Error::last_os_error(), "a section of physical pages not committed whole: reserved, and not used in place");
+            whole = false;
+            handle = make(SEC_RESERVE);
+        }
         if handle.is_null() {
             let error = std::io::Error::last_os_error();
             tracing::warn!(n, %error, "XMemAllocatePhysicalPages failed");
@@ -792,12 +837,14 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         }
         // For the GPU side's in-place census: only a committed section can be
         // opened as a host heap.
-        victory_gpu::title_memory_section(handle as usize, bytes as u64, on_wine());
+        victory_gpu::title_memory_section(handle as usize, bytes as u64, whole);
         sections.push(Arc::new(Section {
             handle,
             pages: pages_here,
             window: std::sync::OnceLock::new(),
             committed: (0..pages_here.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+            // Under Wine `commit` answers for itself.
+            whole: whole && !on_wine(),
         }));
         left -= pages_here;
     }
@@ -880,7 +927,7 @@ impl View {
             return None;
         }
         let view = View { at, len };
-        if !commit(at.Value as usize, len) {
+        if !slice.section.whole && !commit(at.Value as usize, len) {
             tracing::warn!(error = %std::io::Error::last_os_error(), n, "physical pages not committed for a write");
             return None;
         }

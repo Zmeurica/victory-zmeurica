@@ -6362,6 +6362,20 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
         }
     };
+    // A part of the cell in place that holds the ask (`inplace::place_within`)
+    // comes before a copy of the cell: what shaders write through it is in
+    // no copy.
+    let part = |map: &BTreeMap<(u64, u64), Arc<Shadow>>| {
+        let there = map.range((cell, 0)..=(address, u64::MAX)).filter(|(_, shadow)| shadow.place.is_some()).map(|(key, _)| *key);
+        holder(there, address, end).and_then(|key| map.get(&key).cloned())
+    };
+    if crate::inplace::parts() {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(shadow) = part(&map) {
+            note(&shadow);
+            return Some(shadow);
+        }
+    }
     // The window is there already (nearly always): readers share the lock.
     if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
@@ -6394,6 +6408,19 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         note(&shadow);
         map.insert((start, len), shadow.clone());
         return Some(shadow);
+    }
+    // Or the part of it around the ask that can be.
+    if crate::inplace::parts() {
+        if let Some(shadow) = part(&map) {
+            note(&shadow);
+            return Some(shadow);
+        }
+        if let Some((placed, start, len)) = crate::inplace::place_within(address, end, start, len, unsized_ask) {
+            let shadow = Arc::new(Shadow::placed(placed, start, len, true));
+            note(&shadow);
+            map.insert((start, len), shadow.clone());
+            return Some(shadow);
+        }
     }
     // One buffer in the card's memory, filled by the CPU through the bus.
     if let Some((buffer, data)) = window_mapped_for(len) {

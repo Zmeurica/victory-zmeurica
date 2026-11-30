@@ -130,6 +130,99 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
     Ok(Placed { buffer, heap, gpu, bias: start - at })
 }
 
+/// Whether view memory is placed too (`VICTORY_INPLACE_POOL=1`; off by
+/// default): the runtime then makes the title's physical pages as sections
+/// committed whole (`victory-hle` xmem reads the same switch), each of which
+/// is opened as one heap when something of it is first asked for, and a
+/// window or title buffer that is one run of one section is a buffer placed
+/// at the run's offset. What [`level`] says is placed holds for both kinds
+/// of memory.
+///
+/// The heap is the section, whatever the views do (the probe:
+/// `section_outlives_views`), so the guards of `crate::watch` on other
+/// copies' views of the same pages go on as before, and the title maps and
+/// unmaps freely. What the address shows is another matter: when the title
+/// maps other pages there, what is in place there is let go
+/// ([`title_memory_freeing`], from the runtime's remapping calls).
+///
+/// What it costs: opening locks the whole section into the PC's memory and
+/// counts it as memory shared with the card (RX 9070 XT, 32.0.32029.2010:
+/// 512 MiB in 34 ms), once per section. [`most`] counts what is placed, not
+/// what is locked.
+///
+/// shortcut: scattered pages and runs over two sections stay copies.
+/// shortcut: one placed buffer for each window or title buffer, as with
+/// private memory, all in the section's one heap; another PC's driver was
+/// reported to hang with some 150 buffers in place.
+pub(crate) fn pool() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INPLACE_POOL").is_some_and(|v| v == "1"))
+}
+
+/// The heaps opened on sections, by the section's handle; `None`: the host
+/// refused, and is not asked again.
+static HEAPS: std::sync::Mutex<Vec<(usize, Option<ID3D12Heap>)>> = std::sync::Mutex::new(Vec::new());
+
+/// Asks for a section's heap turned down for want of room in the PC's
+/// memory shared with the card ([`section_heap`]).
+static NO_ROOM: AtomicU64 = AtomicU64::new(0);
+
+/// The heap of `section`, opened at the first call. `Err` with nothing if
+/// the section was not made committed or the host refused it before.
+fn section_heap(device: &ID3D12Device, section: usize) -> Result<ID3D12Heap, Option<windows::core::Error>> {
+    let mut heaps = HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, heap)) = heaps.iter().find(|h| h.0 == section) {
+        return heap.clone().ok_or(None);
+    }
+    let Some(bytes) = views().sections.iter().find(|s| s.0 == section && s.2).map(|s| s.1) else {
+        return Err(None);
+    };
+    // An opened section counts whole as the PC's memory shared with the
+    // card, whatever of it is used. With that account full the host gives
+    // no more buffers of any kind and the device is lost (run inplace-2,
+    // 32 GB of RAM: 12.6 of 15.1 GB in use by copies before any section,
+    // seven sections opened, 6.2 GB, for 0.8 GB of windows in place). So
+    // only while the section leaves a fifth of that budget free; asked
+    // again later, as copies go.
+    if let Some([_, _, budget, used]) = crate::host::host().and_then(|host| host.video_memory())
+        && used + bytes > budget / 5 * 4
+    {
+        if NO_ROOM.fetch_add(1, Ordering::Relaxed) == 0 {
+            tracing::warn!(
+                "a section of the title's pages, {} MB, not opened as a heap: {} of {} MB of the PC's memory shared with the card are in use; copies, as before",
+                bytes >> 20,
+                used >> 20,
+                budget >> 20
+            );
+        }
+        return Err(None);
+    }
+    let started = std::time::Instant::now();
+    let opened = open(device, From::Section(section));
+    match &opened {
+        Ok(_) => tracing::info!(
+            "a section of the title's pages, {} MB, opened as a heap in {:.1} ms",
+            bytes >> 20,
+            started.elapsed().as_secs_f64() * 1000.0
+        ),
+        Err(e) => tracing::warn!(error = %e, mb = bytes >> 20, "a section of the title's pages not opened as a heap: copies, as before"),
+    }
+    heaps.push((section, opened.as_ref().ok().cloned()));
+    opened.map_err(Some)
+}
+
+/// A buffer placed over the 64 KiB pages of `len` bytes from byte `offset`
+/// of `section`, in the section's heap. `Err` as [`place_part`]'s.
+pub(crate) fn place_run(device: &ID3D12Device, section: usize, offset: u64, len: u64) -> Result<Placed, Option<windows::core::Error>> {
+    let at = offset & !(K64 as u64 - 1);
+    let bytes = (offset + len.max(1)).next_multiple_of(K64 as u64) - at;
+    let heap = section_heap(device, section)?;
+    let buffer = place(device, &heap, at, bytes).map_err(Some)?;
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (offset - at);
+    Ok(Placed { buffer, heap, gpu, bias: offset - at })
+}
+
 /// Title memory `[start, start + len)` in place, for a window outside
 /// buffers or a title buffer, if [`level`] asks for it and the memory can
 /// be opened; `None` leaves the caller to make a copy, as before.
@@ -138,16 +231,26 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
         return None;
     }
     // View memory: known from the runtime without asking Windows.
-    if cover(start as usize, len as usize) != Cover::None {
-        STATS[4].fetch_add(1, Ordering::Relaxed);
-        return None;
-    }
+    let run = match cover(start as usize, len as usize) {
+        Cover::None => None,
+        // One run of a section made committed: a buffer in the section's
+        // own heap ([`pool`]).
+        Cover::Run(section, offset) if pool() => Some((section, offset)),
+        _ => {
+            STATS[4].fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+    };
     if STATS[1].load(Ordering::Relaxed) + STATS[3].load(Ordering::Relaxed) + len > most() {
         STATS[6].fetch_add(1, Ordering::Relaxed);
         return None;
     }
     let host = crate::host::host()?;
-    match place_part(&host.device, start, len) {
+    let placed = match run {
+        Some((section, offset)) => place_run(&host.device, section, offset, len),
+        None => place_part(&host.device, start, len),
+    };
+    match placed {
         Ok(placed) => {
             let at = if window { 0 } else { 2 };
             STATS[at].fetch_add(1, Ordering::Relaxed);
@@ -174,6 +277,170 @@ pub(crate) fn counted(window: bool, bytes: u64) {
     STATS[at].fetch_add(1, Ordering::Relaxed);
     STATS[at + 1].fetch_add(bytes, Ordering::Relaxed);
 }
+
+/// Whether a window whose 4 MiB cell cannot be placed whole is placed in
+/// part ([`place_within`]): on with [`pool`] (`VICTORY_INPLACE_PARTS=0`:
+/// whole cells only).
+///
+/// Why: the title maps its pool a 64 KiB page at a time (124,733 of
+/// 124,745 views in run inplace-1), so a cell of it nearly always has
+/// pages that are not mapped, or pages from elsewhere in the section: of
+/// 989 windows, 552 (2,260 MB) had unmapped pages and one was a run. The
+/// same holds for private memory committed in pieces (344 windows, 1,440
+/// MB). What an ask names is far less than its cell.
+pub(crate) fn parts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| pool() && std::env::var_os("VICTORY_INPLACE_PARTS").is_none_or(|v| v != "0"))
+}
+
+/// A part of a cell that can be placed.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) struct Part {
+    /// The title memory the window stands for: start and bytes.
+    pub(crate) start: u64,
+    pub(crate) len: u64,
+    /// The section and the offset of `start` in it.
+    section: usize,
+    offset: u64,
+    /// The bytes of the buffer to place there, `len` or more.
+    bytes: u64,
+}
+
+/// The section and offset of the 64 KiB page at `page`, if a view shows it.
+fn page_in(views: &BTreeMap<usize, (usize, usize, u64)>, page: usize) -> Option<(usize, u64)> {
+    let (&base, &(bytes, section, offset)) = views.range(..=page).next_back()?;
+    (page < base + bytes).then(|| (section, offset + (page - base) as u64))
+}
+
+/// The part of the cell `[cell, cell_end)` of view memory that an ask of
+/// `[address, end)` is placed with: the pages around the ask that follow
+/// each other in one section, as far as they go inside the cell.
+///
+/// An ask without a length (`unsized_ask`: a root view) reads from its
+/// address on, to wherever, so its window stands for everything up to the
+/// cell's end and its buffer is as long, over the section's bytes whatever
+/// they are: behind the run nothing is mapped, and the read is of memory
+/// that is there. Turned down if another page is mapped behind the run
+/// (the title's next bytes are elsewhere in the section), or the section
+/// ends before the cell does.
+fn part_in(
+    views: &BTreeMap<usize, (usize, usize, u64)>,
+    sections: &[(usize, u64, bool)],
+    (address, end): (u64, u64),
+    (cell, cell_end): (u64, u64),
+    unsized_ask: bool,
+) -> Option<Part> {
+    let k = K64 as u64;
+    let first = address & !(k - 1);
+    let (section, at) = page_in(views, first as usize)?;
+    let &(_, size, committed) = sections.iter().find(|s| s.0 == section)?;
+    if !committed {
+        return None;
+    }
+    let follows = |page: u64, offset: u64| page_in(views, page as usize) == Some((section, offset));
+    let (mut start, mut offset) = (first, at);
+    while start > cell && offset >= k && follows(start - k, offset - k) {
+        (start, offset) = (start - k, offset - k);
+    }
+    let mut reach = first + k;
+    while reach < cell_end && follows(reach, at + (reach - first)) {
+        reach += k;
+    }
+    if reach < end {
+        return None;
+    }
+    if !unsized_ask {
+        return Some(Part { start, len: reach - start, section, offset, bytes: reach - start });
+    }
+    if reach < cell_end && page_in(views, reach as usize).is_some() || offset + (cell_end - start) > size {
+        return None;
+    }
+    Some(Part { start, len: cell_end - start, section, offset, bytes: cell_end - start })
+}
+
+/// The part of the cell `[cell, cell_end)` of private memory that an ask
+/// of `[address, end)` is placed with: the 64 KiB pages around the ask
+/// that are committed read-write, inside the cell. For an ask without a
+/// length only if they reach the cell's end: behind them is nothing a
+/// buffer could be placed over.
+fn private_part(address: u64, end: u64, cell: u64, cell_end: u64, unsized_ask: bool) -> Option<(u64, u64)> {
+    // Windows names a run of like pages from the address asked about on,
+    // not from where it begins: from the cell's start, run by run, to the
+    // one that holds the ask (a cell has a handful).
+    let (mut at, mut base) = (cell, None);
+    let reach = loop {
+        // SAFETY: plain data filled in by the query.
+        let mut info: mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        if unsafe { mem::VirtualQuery(at as *const c_void, &mut info, size_of_val(&info)) } == 0 || info.RegionSize == 0 {
+            return None;
+        }
+        let fits = info.Type == mem::MEM_PRIVATE && info.State == mem::MEM_COMMIT && info.Protect == mem::PAGE_READWRITE;
+        let next = info.BaseAddress as u64 + info.RegionSize as u64;
+        base = if fits { base.or(Some(at)) } else { None };
+        if next > address {
+            break next;
+        }
+        at = next;
+    };
+    let k = K64 as u64;
+    let start = base?.next_multiple_of(k);
+    let reach = reach.min(cell_end) & !(k - 1);
+    (start <= address && end <= reach && (!unsized_ask || reach == cell_end)).then(|| (start, reach - start))
+}
+
+/// A window for an ask of `[address, end)` whose cell `[cell, cell + len)`
+/// could not be placed whole: the part of it around the ask that can
+/// ([`parts`]), as (buffer, start, bytes of title memory it stands for).
+pub(crate) fn place_within(address: u64, end: u64, cell: u64, len: u64, unsized_ask: bool) -> Option<(Placed, u64, u64)> {
+    if level() < 1 || !parts() {
+        return None;
+    }
+    let cell_end = cell + len;
+    let part = {
+        let v = views();
+        match page_in(&v.views, (address & !(K64 as u64 - 1)) as usize) {
+            Some(_) => Some(part_in(&v.views, &v.sections, (address, end), (cell, cell_end), unsized_ask)?),
+            None => None,
+        }
+    };
+    let (start, bytes) = match part {
+        Some(part) => (part.start, part.len),
+        None => private_part(address, end, cell, cell_end, unsized_ask)?,
+    };
+    if bytes == len {
+        return None; // the whole cell: turned down before
+    }
+    if STATS[1].load(Ordering::Relaxed) + STATS[3].load(Ordering::Relaxed) + bytes > most() {
+        STATS[6].fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    let host = crate::host::host()?;
+    let placed = match part {
+        Some(part) => place_run(&host.device, part.section, part.offset, part.bytes),
+        None => place_part(&host.device, start, bytes),
+    };
+    match placed {
+        Ok(placed) => {
+            STATS[0].fetch_add(1, Ordering::Relaxed);
+            STATS[1].fetch_add(bytes, Ordering::Relaxed);
+            PARTS[0].fetch_add(1, Ordering::Relaxed);
+            PARTS[1].fetch_add(bytes, Ordering::Relaxed);
+            Some((placed, start, bytes))
+        }
+        Err(e) => {
+            if let Some(e) = e
+                && STATS[5].fetch_add(1, Ordering::Relaxed) < 8
+            {
+                tracing::warn!(start = format_args!("{start:#x}"), bytes, error = %e, "a part of a window not opened in place: a copy instead");
+            }
+            None
+        }
+    }
+}
+
+/// Windows placed in part since the start, and their bytes.
+static PARTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// What [`place_for`] gave is gone.
 pub(crate) fn gone(window: bool, bytes: u64) {
@@ -209,7 +476,7 @@ fn say() {
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
     tracing::info!(
         "title memory in place: {} windows {} MB, {} title buffers {} MB (no copy, no refresh, no copy-back); turned down: {} view memory or not private memory committed whole, \
-         {} refused by the host, {} over VICTORY_INPLACE_MB; {} let go because their memory changed",
+         {} refused by the host, {} over VICTORY_INPLACE_MB; {} let go because their memory changed; placed in part since the start: {} windows of {} MB; {} asks for a section's heap with no room for it",
         s[0],
         s[1] >> 20,
         s[2],
@@ -217,7 +484,10 @@ fn say() {
         s[4],
         s[5],
         s[6],
-        s[7]
+        s[7],
+        PARTS[0].load(Ordering::Relaxed),
+        PARTS[1].load(Ordering::Relaxed) >> 20,
+        NO_ROOM.load(Ordering::Relaxed)
     );
 }
 
@@ -317,6 +587,9 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
     // had it before (it stays mapped: someone may be writing through it).
     v.whole.retain(|w| w.0 != section);
     v.sections.push((section, bytes, committed));
+    drop(v);
+    // And its heap was that section's.
+    HEAPS.lock().unwrap_or_else(|e| e.into_inner()).retain(|h| h.0 != section);
 }
 
 /// The runtime lets go of a section, and of its handle: no view the title
@@ -327,6 +600,9 @@ pub fn title_memory_section_gone(section: usize) {
         let at = v.whole.iter().position(|w| w.0 == section);
         at.map(|i| v.whole.swap_remove(i).1)
     };
+    // The heap of ours goes; the buffers placed in it hold it until the
+    // last list and slot let go of them.
+    HEAPS.lock().unwrap_or_else(|e| e.into_inner()).retain(|h| h.0 != section);
     if let Some(base) = whole.filter(|&base| base != 0) {
         // SAFETY: a view of ours. Who writes through it found the section
         // in a view the title saw and holds off its unmapping
@@ -1500,6 +1776,127 @@ pub(crate) mod tests {
             assert!(gone, "the heap keeps the pages");
             assert!(matches!(place_part(&device, start, len), Err(None)));
             mem::VirtualFree(base.cast(), 0, mem::MEM_RELEASE);
+        }
+    }
+
+    /// The page pool's way ([`pool`]) on the software adapter: a run of a
+    /// committed section that the title sees through a view is placed at
+    /// the run's offset in the section's one heap; the GPU reads what the
+    /// title wrote through the view and writes what it reads there, also
+    /// with the view read-only; a second run shares the heap; a section
+    /// made reserved, and one let go, are turned down without a heap.
+    #[test]
+    fn warp_a_run_of_the_page_pool_in_place_shows_its_bytes() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = warp() else { return };
+        // SAFETY: a section and a view of the test's own.
+        unsafe {
+            let invalid = windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+            let bytes = 16 * K64;
+            let handle = mem::CreateFileMappingW(invalid, std::ptr::null(), mem::PAGE_READWRITE | mem::SEC_COMMIT, 0, bytes as u32, std::ptr::null());
+            assert!(!handle.is_null());
+            let section = handle as usize;
+            title_memory_section(section, bytes as u64, true);
+            // The title sees pages 4 to 11 of the section.
+            let view = mem::MapViewOfFile(handle, mem::FILE_MAP_WRITE, 0, (4 * K64) as u32, 8 * K64).Value.cast::<u8>();
+            assert!(!view.is_null());
+            title_memory_view(view as usize, 8 * K64, section, (4 * K64) as u64);
+            let (start, len) = (view as usize + K64 + 0x1230, 2 * K64 + 5);
+            let Cover::Run(of, offset) = cover(start, len) else { panic!("one run") };
+            assert_eq!((of, offset), (section, (5 * K64 + 0x1230) as u64));
+            let placed = place_run(&device, of, offset, len as u64).unwrap_or_else(|e| panic!("not placed: {e:?}"));
+            assert_eq!(placed.bias, 0x1230);
+            assert_eq!(placed.buffer.GetDesc().Width, 3 * K64 as u64, "the pages that hold the run");
+            let mut rig = Rig::new(&device).unwrap();
+            fill(start as *mut u8, len, 9);
+            let got = rig.fetch(&placed.buffer, placed.bias, len).unwrap();
+            assert!(same(start as *const u8, &got), "the GPU reads what the title wrote through its view");
+            // Guarded as another copy's refresh leaves it: the GPU writes all the same.
+            let mut old = 0;
+            assert_ne!(mem::VirtualProtect(view.cast(), 8 * K64, mem::PAGE_READONLY, &mut old), 0);
+            rig.store(&placed.buffer, placed.bias + 16, &[0xa5; 64]).unwrap();
+            assert!(same((start + 16) as *const u8, &[0xa5; 64]), "the GPU's write is at the title's address");
+            // Another run of the section: the same heap.
+            let other = place_run(&device, section, 0, K64 as u64).unwrap_or_else(|e| panic!("not placed: {e:?}"));
+            assert_eq!(other.heap, placed.heap);
+            assert_eq!(HEAPS.lock().unwrap().iter().filter(|h| h.0 == section).count(), 1);
+            drop((placed, other));
+            // The runtime lets the section go: no heap of ours is kept, and none is made.
+            views_gone(view as usize, 8 * K64);
+            mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: view.cast() });
+            title_memory_section_gone(section);
+            assert!(HEAPS.lock().unwrap().iter().all(|h| h.0 != section));
+            windows_sys::Win32::Foundation::CloseHandle(handle);
+            // A section made reserved is not asked of the host.
+            let reserved = mem::CreateFileMappingW(invalid, std::ptr::null(), mem::PAGE_READWRITE | mem::SEC_RESERVE, 0, bytes as u32, std::ptr::null());
+            title_memory_section(reserved as usize, bytes as u64, false);
+            assert!(matches!(place_run(&device, reserved as usize, 0, K64 as u64), Err(None)));
+            assert!(HEAPS.lock().unwrap().iter().all(|h| h.0 != reserved as usize));
+            title_memory_section_gone(reserved as usize);
+            windows_sys::Win32::Foundation::CloseHandle(reserved);
+        }
+    }
+
+    /// The part of a cell an ask is placed with: the pages around it that
+    /// follow each other in one committed section; for an ask without a
+    /// length only when nothing else is mapped behind them and the section
+    /// reaches as far as the cell.
+    #[test]
+    fn a_part_of_a_cell_is_the_run_around_the_ask() {
+        let k = K64 as u64;
+        let (cell, cell_end) = (0x7fe0_0040_0000_u64, 0x7fe0_0040_0000_u64 + 64 * k);
+        let page = |n: u64| (cell + n * k) as usize;
+        let mut views: BTreeMap<usize, (usize, usize, u64)> = BTreeMap::new();
+        // Pages 4, 5, 6 of the cell show pages 10, 11, 12 of section 7, each
+        // a view of its own; page 7 shows a page from elsewhere; 8 nothing;
+        // 20 and 21 one view; page 3 a reserved section's.
+        for (at, offset) in [(4, 10), (5, 11), (6, 12), (7, 40)] {
+            views.insert(page(at), (K64, 7, offset * k));
+        }
+        views.insert(page(20), (2 * K64, 7, 50 * k));
+        views.insert(page(3), (K64, 9, 0));
+        let sections = [(7usize, 64 * k, true), (9, 64 * k, false)];
+        let part = |address: u64, len: u64, unsized_ask: bool| part_in(&views, &sections, (address, address + len), (cell, cell_end), unsized_ask);
+        // An ask in the middle takes the whole run, not the page from elsewhere.
+        let run = Part { start: cell + 4 * k, len: 3 * k, section: 7, offset: 10 * k, bytes: 3 * k };
+        assert_eq!(part(cell + 5 * k + 0x123, 100, false), Some(run));
+        assert_eq!(part(cell + 4 * k, 3 * k, false), Some(run));
+        // Past the run's end, or in a page nothing shows: no part.
+        assert_eq!(part(cell + 6 * k, 2 * k, false), None);
+        assert_eq!(part(cell + 8 * k, 16, false), None);
+        // A reserved section cannot be opened.
+        assert_eq!(part(cell + 3 * k, 16, false), None);
+        // Without a length: not with another page mapped behind the run...
+        assert_eq!(part(cell + 5 * k, 1, true), None);
+        // ...but with nothing behind it: to the cell's end, over the
+        // section's bytes; unless the section ends first.
+        let tail = Part { start: cell + 20 * k, len: 44 * k, section: 7, offset: 50 * k, bytes: 44 * k };
+        assert_eq!(part(cell + 21 * k + 8, 1, true), None, "the section ends 14 pages on");
+        let roomy = [(7usize, 128 * k, true)];
+        assert_eq!(part_in(&views, &roomy, (cell + 21 * k + 8, cell + 21 * k + 9), (cell, cell_end), true), Some(tail));
+    }
+
+    /// Private memory committed in pieces: the committed pages around the
+    /// ask, inside the cell, and for an ask without a length only if they
+    /// reach the cell's end.
+    #[test]
+    fn a_part_of_private_memory_is_what_is_committed_around_the_ask() {
+        // SAFETY: an allocation of the test's own.
+        unsafe {
+            let k = K64 as u64;
+            let base = mem::VirtualAlloc(std::ptr::null(), 16 * K64, mem::MEM_RESERVE, mem::PAGE_READWRITE) as u64;
+            assert_ne!(base, 0);
+            mem::VirtualAlloc((base + 2 * k) as *const c_void, 3 * K64, mem::MEM_COMMIT, mem::PAGE_READWRITE);
+            mem::VirtualAlloc((base + 12 * k) as *const c_void, 4 * K64, mem::MEM_COMMIT, mem::PAGE_READWRITE);
+            let (cell, cell_end) = (base, base + 16 * k);
+            assert_eq!(private_part(base + 3 * k + 5, base + 3 * k + 9, cell, cell_end, false), Some((base + 2 * k, 3 * k)));
+            assert_eq!(private_part(base + 4 * k, base + 6 * k, cell, cell_end, false), None, "past what is committed");
+            assert_eq!(private_part(base + 7 * k, base + 7 * k + 1, cell, cell_end, false), None, "reserved only");
+            assert_eq!(private_part(base + 3 * k, base + 3 * k + 1, cell, cell_end, true), None, "it does not reach the cell's end");
+            assert_eq!(private_part(base + 13 * k, base + 13 * k + 1, cell, cell_end, true), Some((base + 12 * k, 4 * k)));
+            // Cut to the cell.
+            assert_eq!(private_part(base + 13 * k, base + 13 * k + 1, base + 13 * k, base + 15 * k, false), Some((base + 13 * k, 2 * k)));
+            mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE);
         }
     }
 
