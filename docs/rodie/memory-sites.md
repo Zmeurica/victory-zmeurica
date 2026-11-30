@@ -92,3 +92,11 @@ it mapped them — per-frame data living in the tile pool. So port 6 as designed
 page once, when it is mapped) would not remove them. What removes them is the writers
 writing where the card reads: the next step is to name the title code that writes these
 pages (the guards' write faults carry the writer's address).
+
+## Who writes the 16 GB space's pages (run of 1 December 00:01)
+
+Guard write faults by the writing instruction showed none in the 16 GB space: the CPU does
+not write those addresses (they are an alias of the pool's pages); it writes the pool's own
+mapping, which the write watch follows (no faulting instruction to name). Naming the
+writers needs the pool's pages guarded, or the title's code read in IDA around its
+streaming (`title+0xf2c470`) and per-frame upload paths.
