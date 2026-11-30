@@ -46,7 +46,7 @@ static COPIED: Mutex<Option<HashMap<Site, [u64; 4]>>> = Mutex::new(None);
 static REGIONS: [Mutex<BTreeMap<u64, (u64, Site)>>; 2] = [const { Mutex::new(BTreeMap::new()) }; 2];
 
 /// Per site of [`REGIONS`] since the last line: refreshes and bytes, kind.
-static WINDOW_COPIED: Mutex<Option<HashMap<(u8, Site), [u64; 2]>>> = Mutex::new(None);
+static WINDOW_COPIED: Mutex<Option<HashMap<(u8, Site, u64, u64), [u64; 2]>>> = Mutex::new(None);
 
 /// The title allocated (`kind` 0) or mapped pages into (1) `[start, start + len)`.
 pub(crate) fn region(start: u64, len: u64, kind: u8) {
@@ -64,9 +64,9 @@ pub(crate) fn region(start: u64, len: u64, kind: u8) {
     regions.insert(start, (end, site));
 }
 
-fn region_site(kind: usize, at: u64) -> Option<Site> {
+fn region_site(kind: usize, at: u64) -> Option<(Site, u64, u64)> {
     let regions = REGIONS[kind].lock().unwrap_or_else(|e| e.into_inner());
-    regions.range(..=at).next_back().filter(|(_, (end, _))| at < *end).map(|(_, (_, site))| *site)
+    regions.range(..=at).next_back().filter(|(_, (end, _))| at < *end).map(|(start, (end, site))| (*site, *start, *end - *start))
 }
 /// Refreshes counted to no known buffer since the last line, and bytes.
 static UNKNOWN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -173,7 +173,7 @@ pub(crate) fn copied(at: u64, bytes: u64) {
             UNKNOWN[0].fetch_add(1, Ordering::Relaxed);
             UNKNOWN[1].fetch_add(bytes, Ordering::Relaxed);
             // A window: to the mapping of its pages, else its allocation.
-            let found = region_site(1, at).map(|s| (1u8, s)).or_else(|| region_site(0, at).map(|s| (0u8, s)));
+            let found = region_site(1, at).map(|(s, a, l)| (1u8, s, a, l)).or_else(|| region_site(0, at).map(|(s, a, l)| (0u8, s, a, l)));
             if let Some(key) = found {
                 let mut w = WINDOW_COPIED.lock().unwrap_or_else(|e| e.into_inner());
                 let e = w.get_or_insert_with(HashMap::new).entry(key).or_insert([0; 2]);
@@ -187,7 +187,7 @@ pub(crate) fn copied(at: u64, bytes: u64) {
 /// The windows' part of [`line`]: the allocations and mappings the most
 /// bytes of windows were copied for.
 fn window_line(frames: f64) -> String {
-    let mut sites: Vec<((u8, Site), [u64; 2])> = {
+    let mut sites: Vec<((u8, Site, u64, u64), [u64; 2])> = {
         let mut w = WINDOW_COPIED.lock().unwrap_or_else(|e| e.into_inner());
         let Some(map) = w.take() else { return String::new() };
         map.into_iter().collect()
@@ -196,12 +196,14 @@ fn window_line(frames: f64) -> String {
     sites
         .iter()
         .take(10)
-        .map(|((kind, s), v)| {
+        .map(|((kind, s, start, len), v)| {
             format!(
-                "{} +{:#x} <- +{:#x} {:.2} MB in {:.0} refreshes",
+                "{} +{:#x} <- +{:#x} ({:#x}+{:#x}) {:.2} MB in {:.0} refreshes",
                 if *kind == 1 { "mapped at" } else { "allocated at" },
                 s.offset,
                 s.then,
+                start,
+                len,
                 v[1] as f64 / frames / 1048576.0,
                 v[0] as f64 / frames
             )
