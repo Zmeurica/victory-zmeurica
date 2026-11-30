@@ -848,7 +848,7 @@ pub(crate) fn digest(bytes: &[u8]) -> Digest {
         std::sync::Arc::new((0..n).map(|_| [const { std::sync::atomic::AtomicU64::new(0) }; 2]).collect());
     let (at, len) = (bytes.as_ptr() as usize, bytes.len());
     let out = parts.clone();
-    crate::shadow::wide_each(n, move |i| {
+    spread(n, move |i| {
         let from = i * WIDE_PIECE;
         let to = (from + WIDE_PIECE).min(len);
         // SAFETY: a piece of `bytes`, which the caller holds until this returns.
@@ -866,6 +866,36 @@ pub(crate) fn digest(bytes: &[u8]) -> Digest {
     digest_one(&all)
 }
 
+
+/// Calls `work` with every number under `n` on threads of its own, at most
+/// eight, and returns when all are done. Not on the shared helpers
+/// (`crate::shadow::wide_each`): a texture is refreshed on them inside
+/// [`with_read`]'s buffer, and the caller of a shared spread takes others'
+/// jobs while it waits, another texture's refresh among them, which wanted
+/// the same buffer ("RefCell already borrowed": the submitting thread
+/// panicked, run of 30 November 18:19).
+fn spread(n: usize, work: impl Fn(usize) + Send + Sync) {
+    let threads = n.min(8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 1..threads {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i >= n {
+                    break;
+                }
+                work(i);
+            });
+        }
+        loop {
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if i >= n {
+                break;
+            }
+            work(i);
+        }
+    });
+}
 /// `crate::host::copy_mapped` of `size` bytes from title memory, on several
 /// threads for a big texture ([`WIDE_FROM`]).
 fn copy_wide(dst: *mut u8, src: *const u8, size: usize) {
@@ -875,7 +905,7 @@ fn copy_wide(dst: *mut u8, src: *const u8, size: usize) {
     }
     let n = size.div_ceil(WIDE_PIECE);
     let (to, from) = (dst as usize, src as usize);
-    crate::shadow::wide_each(n, move |i| {
+    spread(n, move |i| {
         let at = i * WIDE_PIECE;
         let len = WIDE_PIECE.min(size - at);
         crate::host::copy_mapped((to + at) as *mut u8, (from + at) as *const u8, len, false);
