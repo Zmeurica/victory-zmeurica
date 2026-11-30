@@ -42,6 +42,13 @@ Next target: the guards' lock (take it once per asking, keep checks that need no
    `VICTORY_PORT_CONSTANTS=1` (renderer port #1, already in our tree, used by MTrv0/VIctory-AMD-UM):
    run 00:31 on 30 November: 116 ms at 9k draws (worse than 90.7) AND objects changing colours
    (the card reads constants the title is still writing). Rejected; keep off.
+   **Again on 30 November 12:15**, after the pool in place and the copies in place: with the pool
+   the 185 MB heap came in 64 MB sections and port 1 refused it ("not one stretch of a section",
+   run 11:09 = port 2 alone: 68.6 ms at 7,500 draws, no change). With a call of <=256 MB made one
+   section under port 1 (54095929): the heap in place (185 MB, 2,390 fills a frame read out of
+   it), **63.7 ms at 7,500 draws** (68.8 at 9k) against 67.3-70.5 for the runs before, median of
+   medians 59 ms; colours right this time, the player found it a little smoother. (Whiplash, same
+   code, measured ports 1+2: 57-75 -> 53 ms on a 7900 XTX.)
 3. Persistent list views across frames (vesper f8fa30f: 32768 slots, free list, idle sweep).
 
 ## Tuning results, 29 November night (test route, ms a frame per 1,000 draws on frames > 5k draws)
