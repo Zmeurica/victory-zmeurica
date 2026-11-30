@@ -294,6 +294,12 @@ Profile of 30 November (diag build, `target\profiles\route.txt`, ~8,000-9,000 dr
   frame yet (translation and the submitting thread lag behind); a copy froze the bytes at
   submission, in place does not. Fix needs fences the title waits on to follow the card's
   real completion for memory in place, or rings detected and kept as copies.
+- Copies in place for in-place destinations (`VICTORY_INPLACE_COPIES`, f13b63e2): glass the
+  same, at most a little better. Only ~29 such copies a frame (108 KB), too few to be the cause.
+  70.5 ms at 7,500 draws (fit), against 66.8-68.4 in earlier level 3 runs and 68.4-74.1 in
+  level 1 runs: run-to-run spread (~4 ms) is as large as level 3's gain, so the gain itself
+  is not shown. Meanwhile the submitting thread still spends ~58 ms a frame, ~27 ms of the
+  guards' lock waited at watch.rs:2675 and ~22 ms of texture refreshes asking the watch.
 
 This is the unified-memory cost: the layer keeps title memory in sync between RAM and VRAM.
 The large fix is to keep title memory on the card and copy back only pages the CPU touches.
