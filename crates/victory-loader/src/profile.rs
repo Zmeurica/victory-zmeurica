@@ -140,6 +140,42 @@ fn choose(threads: &mut HashMap<u32, Thread>, chosen: &mut Vec<u32>) {
     *chosen = ran.into_iter().take(BUSIEST).map(|(_, id)| id).collect();
 }
 
+/// The name of the function at `address` and the offset into it, from the
+/// program database beside our own executable (`dbghelp`), as
+/// `name+0xoffset`; `None` where there is none (the title's code, the system's
+/// without symbols).
+fn symbol(address: usize) -> Option<String> {
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        SYMBOL_INFOW, SYMOPT_DEFERRED_LOADS, SYMOPT_UNDNAME, SymFromAddrW, SymInitializeW, SymSetOptions,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    static READY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // SAFETY: our own process; the search path is the executables' folders.
+    let ready = *READY.get_or_init(|| unsafe {
+        SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS);
+        SymInitializeW(GetCurrentProcess(), std::ptr::null(), 1) != 0
+    });
+    if !ready {
+        return None;
+    }
+    const NAME: usize = 512;
+    // A SYMBOL_INFOW followed by room for its name.
+    let mut buf = vec![0u64; (size_of::<SYMBOL_INFOW>() + NAME * 2).div_ceil(8)];
+    let info = buf.as_mut_ptr().cast::<SYMBOL_INFOW>();
+    let mut offset = 0u64;
+    // SAFETY: the buffer holds the structure and `NAME` characters after it.
+    unsafe {
+        (*info).SizeOfStruct = size_of::<SYMBOL_INFOW>() as u32;
+        (*info).MaxNameLen = NAME as u32;
+        if SymFromAddrW(GetCurrentProcess(), address as u64, &mut offset, info) == 0 {
+            return None;
+        }
+        let len = ((*info).NameLen as usize).min(NAME);
+        let name = std::slice::from_raw_parts((*info).Name.as_ptr(), len);
+        Some(format!("{}+{offset:#x}", String::from_utf16_lossy(name).replace(';', ",")))
+    }
+}
+
 fn write(
     file: &str,
     threads: &HashMap<u32, Thread>,
@@ -163,7 +199,7 @@ fn write(
     for ((id, phase, frames), n) in counts {
         write!(out, "stack {id} {phase} {n} ")?;
         for f in frames {
-            let name = names.entry(*f).or_insert_with(|| locate(*f as usize));
+            let name = names.entry(*f).or_insert_with(|| symbol(*f as usize).unwrap_or_else(|| locate(*f as usize)));
             write!(out, "{name};")?;
         }
         writeln!(out)?;
