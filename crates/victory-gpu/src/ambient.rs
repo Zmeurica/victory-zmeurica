@@ -144,6 +144,31 @@ pub(crate) fn on() -> bool {
     (set() != Set::Off || specular().is_some()) && !crate::pipeline::builder_runs()
 }
 
+/// Whether anything runs after the title's program of `role`: the stand-ins
+/// ([`on`]), or, while the title's rays run ([`rt_air`]), only the bound of
+/// what the air scatters, with the estimate it needs.
+pub(crate) fn on_for(role: Role) -> bool {
+    if crate::pipeline::builder_runs() { rt_air() && role != Role::Miss } else { on() }
+}
+
+/// `VICTORY_RT_AIR` (on by default with `VICTORY_AMBIENT_AIR`; `0`: off):
+/// with the title's ray tracing running (`VICTORY_BVH_BUILDER=1`) the bound
+/// of what the air scatters ([`air`]) holds too. The rays' light itself is
+/// left as the title made it: the estimate is gathered (`keep`, `place`,
+/// `gather`) but never written over the probes, and reflections are not
+/// touched.
+///
+/// Why: the bound was off with the builder, and rooms filled with a white
+/// haze, the windows burning with star-shaped glare and rainbow streaks
+/// over everything (run of 30 November 16:45, RX 9070 XT, Jason's house:
+/// fine outdoors, washed out indoors). Rays the structures do not stop
+/// (dynamic ones overlap, `docs/fork-ray-tracing.md`) light the air of a
+/// room as if it were outdoors, the veil the bound was made for.
+fn rt_air() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| air() > 0.0 && std::env::var_os("VICTORY_RT_AIR").is_none_or(|v| v != "0"))
+}
+
 /// `VICTORY_AMBIENT_SPECULAR=<share>[,<sky>]`: reflections whose rays found
 /// nothing take `share` of the estimate along the reflected direction
 /// instead of the sky's light; `sky` (0 to 1, 0 if not given) of them stays
@@ -969,7 +994,14 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     };
     // The share of the estimate, and the constant (for reflections: the
     // share of the title's sky kept); the keep runs for either stand-in.
+    // With the title's rays: the air's bound alone ([`rt_air`]); the
+    // estimate is gathered for it and nothing else is written.
+    let rays = crate::pipeline::builder_runs();
+    if rays && (!rt_air() || role == Role::Miss) {
+        return false;
+    }
     let (level, constant) = match (role, set(), specular()) {
+        _ if rays => (0.0, 0.0),
         (Role::Miss, _, Some(s)) => (s.share, s.sky),
         (Role::Miss, _, None) => return false,
         (Role::Radiance, Set::Off, Some(_)) => (0.0, 0.0),
@@ -1040,7 +1072,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     run(&pass.gather, 20, 45, 1);
                     GATHERED.store(true, Ordering::Relaxed);
                 }
-                run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                // (With the title's rays their light stays as it is.)
+                if !rays {
+                    run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                }
             }
             Role::Miss => {
                 // The points afresh, from this frame's depth: the diffuse

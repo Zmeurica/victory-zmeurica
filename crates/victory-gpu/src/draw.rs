@@ -4325,7 +4325,7 @@ impl State {
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
-            && crate::ambient::on()
+            && crate::ambient::on_for(role)
             && ![x, y, z].contains(&0)
             && self.ambient(list, p, role)
         {
@@ -6202,7 +6202,7 @@ impl State {
         if kind == DISPATCH
             && !joined
             && let Some(role @ crate::ambient::Role::Miss) = p.stages.first().and_then(|s| s.shader.ambient)
-            && crate::ambient::on()
+            && crate::ambient::on_for(role)
         {
             unsettle_indirect(list);
             if self.ambient(list, p, role) {
