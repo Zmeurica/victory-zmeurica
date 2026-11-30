@@ -798,7 +798,15 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let mut sections: Vec<Arc<Section>> = Vec::new();
     // With [`pool_in_place`]: sections of [`pool_chunk`] pages, each
     // committed whole, which is what the host opens as a heap.
-    let chunk = if pool_in_place() { pool_chunk() } else { section_chunk(n) };
+    // With renderer port 1 a call of 256 MB at most (the 32-bit graphics
+    // heap's 185 MB come in one) is one section, which [`arrange`] needs to
+    // make the heap one stretch: cut in sections of the pool's size, the port
+    // refused it ("not one stretch of a section") and placed nothing.
+    let chunk = if pool_in_place() {
+        if port_on() && n * PAGE <= 256 << 20 { n.max(pool_chunk()) } else { pool_chunk() }
+    } else {
+        section_chunk(n)
+    };
     let mut left = n;
     while left > 0 {
         let pages_here = left.min(chunk.max(1));
