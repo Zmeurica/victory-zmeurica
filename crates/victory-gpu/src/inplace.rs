@@ -160,6 +160,25 @@ pub(crate) fn pool() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_INPLACE_POOL").map_or(!cfg!(test), |v| v != "0"))
 }
 
+/// Whether a section's heap is opened on a view of ours of it, by address
+/// (`OpenExistingHeapFromAddress1`), not on the section itself
+/// (`OpenExistingHeapFromFileMapping`; `VICTORY_SECTION_VIEW=0`, as before).
+///
+/// Why: a section opened as a heap is never freed, not when the heap is
+/// released nor when the process ends: its whole commit stays charged to
+/// the PC until a restart (probe of 30 November, this PC, Windows 11
+/// 26200 + AMD: 16 sections of 64 MiB, +1,024 MB of commit after the
+/// process was gone, released heaps or not; the same sections opened
+/// through a view, and private memory opened by address, left nothing).
+/// A run opens ~63 of them: ~4 GB of the PC's commit lost a run, and after
+/// some ten runs the title died with "memory allocation failed". By address
+/// the section's pages are locked in the PC's memory while the heap stands
+/// (they are the title's own pages, in use anyway).
+fn section_view() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SECTION_VIEW").is_none_or(|v| v != "0"))
+}
+
 /// The heaps opened on sections, by the section's handle; `None`: the host
 /// refused, and is not asked again.
 static HEAPS: std::sync::Mutex<Vec<(usize, Option<ID3D12Heap>)>> = std::sync::Mutex::new(Vec::new());
@@ -199,7 +218,19 @@ fn section_heap(device: &ID3D12Device, section: usize) -> Result<ID3D12Heap, Opt
         return Err(None);
     }
     let started = std::time::Instant::now();
-    let opened = open(device, From::Section(section));
+    let opened = if section_view() {
+        // A view of ours of the whole section, never unmapped while the
+        // process lives, opened as a heap by its address.
+        // SAFETY: a section handle of `xmem`'s, `bytes` long, made committed.
+        let view = unsafe { mem::MapViewOfFile(section as windows_sys::Win32::Foundation::HANDLE, mem::FILE_MAP_ALL_ACCESS, 0, 0, bytes as usize) };
+        if view.Value.is_null() {
+            Err(windows::core::Error::from_thread())
+        } else {
+            open(device, From::Part(view.Value as usize, bytes as usize))
+        }
+    } else {
+        open(device, From::Section(section))
+    };
     match &opened {
         Ok(_) => tracing::info!(
             "a section of the title's pages, {} MB, opened as a heap in {:.1} ms",
