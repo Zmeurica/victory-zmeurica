@@ -39,6 +39,9 @@ Next target: the guards' lock (take it once per asking, keep checks that need no
    marks, taking ~0.4-1.2 ms; the fallback finds ~30 view records a frame no store told of (vesper's
    memcpy hook, not ported, catches some). Run 22:59 at 9k draws: 90.6 ms against 90.7 for the
    control: no FPS gain (the heap sync is off the critical path). Kept off by default.
+   `VICTORY_PORT_CONSTANTS=1` (renderer port #1, already in our tree, used by MTrv0/VIctory-AMD-UM):
+   run 00:31 on 30 November: 116 ms at 9k draws (worse than 90.7) AND objects changing colours
+   (the card reads constants the title is still writing). Rejected; keep off.
 3. Persistent list views across frames (vesper f8fa30f: 32768 slots, free list, idle sweep).
 
 ## Tuning results, 29 November night (test route, ms a frame per 1,000 draws on frames > 5k draws)
