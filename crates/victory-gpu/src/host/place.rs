@@ -43,6 +43,19 @@ pub(super) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_COPIES_IN_PLACE").is_none_or(|v| v != "0"))
 }
 
+/// Whether a copy into title memory in place (`crate::inplace`) is done on
+/// the card at its place too (`VICTORY_INPLACE_COPIES=0`: at submission on
+/// the CPU, as before). Done at submission it wrote title memory itself,
+/// which the card reads in place: draws ahead of the copy in the list, and
+/// submissions still in the air, read what it put there. With title buffers
+/// in place (`VICTORY_INPLACE=3`) glass had blocky white reflections, worse
+/// as the camera moved (a copy of this frame's camera into last frame's).
+/// Title memory is then written by the card alone, when the copy runs.
+fn in_place_copies() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INPLACE_COPIES").is_none_or(|v| v != "0"))
+}
+
 /// The most bytes copied out of memory shaders do not write.
 const MOST: usize = 8 << 20;
 
@@ -99,7 +112,9 @@ impl Placed {
             // SAFETY: the list's own upload memory of that many bytes.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), to as *mut u8, self.len) };
         }
-        if !free {
+        // In place the card's copy writes title memory when it runs; the CPU
+        // writing it now would show the bytes to what runs before it.
+        if !free || self.shadow.in_place() {
             return None;
         }
         copy_mapped(self.dst as *mut u8, bytes.as_ptr(), self.len, true);
@@ -212,7 +227,7 @@ impl HostList {
         let Some(host) = host() else {
             return false;
         };
-        let Some(to) = crate::shadow::peek(dst as u64, len as u64).filter(|s| !s.in_place()) else {
+        let Some(to) = crate::shadow::peek(dst as u64, len as u64).filter(|s| !s.in_place() || in_place_copies()) else {
             return false;
         };
         let own = shaders_own(src, len);
