@@ -191,6 +191,9 @@ pub(crate) fn copied(at: u64, bytes: u64) {
 /// another in the pool (one run), and the breaks in the others.
 static PAGE_MAPS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
+/// Pages of page-mapping copies by the range's kind (0, 1, 2, 3, other).
+static KINDS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
 /// A batch of a page-mapping copy: its pool ranges as (kind, first pool
 /// page, pages), in order.
 pub(crate) fn page_batch(ranges: &[(u32, u32, u32)]) {
@@ -201,7 +204,11 @@ pub(crate) fn page_batch(ranges: &[(u32, u32, u32)]) {
     let mut next: Option<u32> = None;
     let mut breaks = 0u64;
     for &(kind, start, count) in ranges {
-        if kind != 0 {
+        KINDS[(kind as usize).min(4)].fetch_add(u64::from(count), Ordering::Relaxed);
+        // (Kind 1 repeats one pool page `count` times; a page alone is
+        // a range of one.)
+        if kind != 0 && !(kind == 1 && count == 1) {
+            next = None;
             continue;
         }
         PAGE_MAPS[1].fetch_add(1, Ordering::Relaxed);
@@ -227,8 +234,12 @@ pub(crate) fn page_batch(ranges: &[(u32, u32, u32)]) {
 
 fn page_line(frames: f64) -> String {
     let v: [f64; 10] = std::array::from_fn(|i| PAGE_MAPS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let k: [f64; 5] = std::array::from_fn(|i| KINDS[i].swap(0, Ordering::Relaxed) as f64 / frames);
     format!(
-        "page-mapping copies per frame: {:.1} batches, {:.1} pool ranges of {:.0} pages; ranges by pages 1 / 2-3 / 4-15 / 16-63 / 64+: {:.1} / {:.1} / {:.1} / {:.1} / {:.1}; batches all one run of the pool {:.1}, breaks in the others {:.1}",
+        "page-mapping copies per frame (pages by kind 0 / 1 / 2 / 3 / other: {:.0} / {:.0} / {:.0} / {:.0} / {:.0}): ",
+        k[0], k[1], k[2], k[3], k[4]
+    ) + &format!(
+        "{:.1} batches, {:.1} pool ranges of {:.0} pages; ranges by pages 1 / 2-3 / 4-15 / 16-63 / 64+: {:.1} / {:.1} / {:.1} / {:.1} / {:.1}; batches all one run of the pool {:.1}, breaks in the others {:.1}",
         v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9]
     )
 }
