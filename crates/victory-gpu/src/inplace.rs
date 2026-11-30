@@ -66,7 +66,8 @@ pub(crate) fn probe_level() -> u8 {
 /// buffers that lies in private memory committed whole is not copied: a
 /// part of the title's allocation is opened as a host heap and the window
 /// is a buffer placed over it ([`place_for`]). 2: title buffers too,
-/// except the big ones in the card's memory.
+/// except the big ones in the card's memory. 3: the big ones too (with
+/// `VICTORY_CARD_BUFFERS_MIN_KB=64` that is every title buffer over 64 KiB).
 ///
 /// What stage 1 covers is private memory (`XMemVirtualAlloc`'s). View
 /// memory (the page pool) is turned down here: its section is made
@@ -238,6 +239,10 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
         Cover::Run(section, offset) if pool() => Some((section, offset)),
         _ => {
             STATS[4].fetch_add(1, Ordering::Relaxed);
+            if !window {
+                BUF_DOWN[0].fetch_add(1, Ordering::Relaxed);
+                BUF_DOWN[1].fetch_add(len, Ordering::Relaxed);
+            }
             return None;
         }
     };
@@ -259,6 +264,10 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
         }
         Err(None) => {
             STATS[4].fetch_add(1, Ordering::Relaxed);
+            if !window {
+                BUF_DOWN[2].fetch_add(1, Ordering::Relaxed);
+                BUF_DOWN[3].fetch_add(len, Ordering::Relaxed);
+            }
             None
         }
         Err(Some(e)) => {
@@ -452,6 +461,11 @@ fn unsized_parts() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_INPLACE_UNSIZED").is_some_and(|v| v == "1"))
 }
 
+/// Title buffers turned down since the start, and their bytes: view memory
+/// that is not one run of a committed section (scattered pages), then
+/// private memory not committed whole with one protection.
+static BUF_DOWN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
 /// Windows placed in part since the start, and their bytes.
 static PARTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -489,7 +503,7 @@ fn say() {
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
     tracing::info!(
         "title memory in place: {} windows {} MB, {} title buffers {} MB (no copy, no refresh, no copy-back); turned down: {} view memory or not private memory committed whole, \
-         {} refused by the host, {} over VICTORY_INPLACE_MB; {} let go because their memory changed; placed in part since the start: {} windows of {} MB; {} asks for a section's heap with no room for it",
+         {} refused by the host, {} over VICTORY_INPLACE_MB; {} let go because their memory changed; placed in part since the start: {} windows of {} MB; {} asks for a section's heap with no room for it; title buffers turned down since the start: {} of {} MB scattered view memory, {} of {} MB private memory not committed whole",
         s[0],
         s[1] >> 20,
         s[2],
@@ -500,7 +514,11 @@ fn say() {
         s[7],
         PARTS[0].load(Ordering::Relaxed),
         PARTS[1].load(Ordering::Relaxed) >> 20,
-        NO_ROOM.load(Ordering::Relaxed)
+        NO_ROOM.load(Ordering::Relaxed),
+        BUF_DOWN[0].load(Ordering::Relaxed),
+        BUF_DOWN[1].load(Ordering::Relaxed) >> 20,
+        BUF_DOWN[2].load(Ordering::Relaxed),
+        BUF_DOWN[3].load(Ordering::Relaxed) >> 20
     );
 }
 
