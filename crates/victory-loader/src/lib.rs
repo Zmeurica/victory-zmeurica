@@ -37,6 +37,8 @@ mod profile;
 #[cfg(windows)]
 mod stacks;
 #[cfg(windows)]
+pub mod hooks;
+#[cfg(windows)]
 mod threads;
 #[cfg(windows)]
 mod thunks;

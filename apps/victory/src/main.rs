@@ -9,6 +9,7 @@ mod inspect;
 mod play;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
+mod rodie;
 mod run;
 mod shader;
 mod translate;

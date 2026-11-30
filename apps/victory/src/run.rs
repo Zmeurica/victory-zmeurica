@@ -410,6 +410,9 @@ pub fn run(
     victory_hle::runtime::use_console_timers();
     // SAFETY: the title image is mapped and bound, and no title thread runs yet.
     unsafe { victory_hle::mousehook::install(image.base()) };
+    // Rodie's ports, the title's functions replaced by ours (`rodie`).
+    // SAFETY: as above.
+    unsafe { crate::rodie::install(image.base(), build.is_some()) };
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
     let late = LateDlls {

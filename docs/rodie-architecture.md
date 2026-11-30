@@ -91,3 +91,26 @@ For each port: the function(s) at their image offsets for build
 `b99f876b…` (`victory-game` `KNOWN_BUILDS`), their arguments and results,
 who calls them and what the callers do with the memory afterwards. Notes go
 under `docs/rodie/` per subsystem; no disassembly or game data is committed.
+
+## Replacing a title function (the mechanism, 1 December)
+
+`victory_loader::hooks` replaces a function of the title's with ours at run time, once the
+image is mapped and before its threads start: the function's first bytes are checked
+against what the port expects (another build, or any byte changed, refuses it), moved to a
+trampoline that still runs the title's own version, and replaced by an absolute jump to
+our implementation. Tests run it on real machine code (`cargo test -p victory-loader
+--lib hooks`).
+
+To add a port, in `apps/victory/src/rodie.rs`:
+
+1. From IDA: the function's offset in build `b99f876b…` and its first bytes — whole
+   instructions, at least 14 bytes, none addressed relative to the instruction pointer,
+   none a jump target from inside the function.
+2. Our implementation: an `extern "system"` function with the same arguments and result
+   (in `victory-hle` or `victory-gpu`, where the PC layer lives).
+3. A static `AtomicUsize` for the original (the trampoline), to call the title's own
+   function where ours does not take over.
+4. A line in `ports()`, behind its switch `VICTORY_RODIE_<NAME>=1`.
+
+Then a controlled A/B in game (two places held still 60 s, ray tracing on), pictures
+compared, and only then on by default.
