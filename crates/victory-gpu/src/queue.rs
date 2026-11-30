@@ -1324,7 +1324,7 @@ extern "system" fn copy_page_mappings(
         let mut at = b.destination;
         if crate::rodie::on() {
             let r: Vec<(u32, u32, u32)> = ranges.iter().map(|r| (r.kind, r.start, r.count)).collect();
-            crate::rodie::page_batch(&r);
+            crate::rodie::page_batch(b.destination, &r);
         }
         for r in ranges {
             let len = u64::from(r.count) * PAGE;

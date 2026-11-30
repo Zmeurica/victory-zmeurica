@@ -172,6 +172,7 @@ pub(crate) fn copied(at: u64, bytes: u64) {
         None => {
             UNKNOWN[0].fetch_add(1, Ordering::Relaxed);
             UNKNOWN[1].fetch_add(bytes, Ordering::Relaxed);
+            count_age(at, bytes);
             // A window: to the mapping of its pages, else its allocation.
             let found = region_site(1, at).map(|(s, a, l)| (1u8, s, a, l)).or_else(|| region_site(0, at).map(|(s, a, l)| (0u8, s, a, l)));
             if let Some(key) = found {
@@ -196,9 +197,26 @@ static KINDS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// A batch of a page-mapping copy: its pool ranges as (kind, first pool
 /// page, pages), in order.
-pub(crate) fn page_batch(ranges: &[(u32, u32, u32)]) {
+pub(crate) fn page_batch(destination: u64, ranges: &[(u32, u32, u32)]) {
     if !on() {
         return;
+    }
+    // When each destination page was mapped (or unmapped), for [`copied`].
+    {
+        let frame = crate::frame::current();
+        let mut mapped = MAPPED_AT.lock().unwrap_or_else(|e| e.into_inner());
+        let mapped = mapped.get_or_insert_with(HashMap::new);
+        let mut at = destination;
+        for &(kind, _, count) in ranges {
+            for _ in 0..count {
+                if kind == 2 {
+                    mapped.remove(&(at >> 16));
+                } else {
+                    mapped.insert(at >> 16, frame);
+                }
+                at += 1 << 16;
+            }
+        }
     }
     PAGE_MAPS[0].fetch_add(1, Ordering::Relaxed);
     let mut next: Option<u32> = None;
@@ -232,6 +250,36 @@ pub(crate) fn page_batch(ranges: &[(u32, u32, u32)]) {
     PAGE_MAPS[9].fetch_add(breaks, Ordering::Relaxed);
 }
 
+
+/// The frame each 64 KiB page of a page-mapping copy's destination was last
+/// mapped in, by page number.
+static MAPPED_AT: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
+
+/// Window copies by the age of their page's mapping, since the last line:
+/// refreshes and bytes in the frame it was mapped or the next (0), 2 to 30
+/// frames after (1), later (2), on a page no page-mapping copy mapped (3).
+static AGE: [[AtomicU64; 2]; 4] = [const { [const { AtomicU64::new(0) }; 2] }; 4];
+
+fn count_age(at: u64, bytes: u64) {
+    let frame = crate::frame::current();
+    let mapped = MAPPED_AT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&(at >> 16)).copied());
+    let bucket = match mapped.map(|f| frame.saturating_sub(f)) {
+        Some(0..=1) => 0,
+        Some(2..=30) => 1,
+        Some(_) => 2,
+        None => 3,
+    };
+    AGE[bucket][0].fetch_add(1, Ordering::Relaxed);
+    AGE[bucket][1].fetch_add(bytes, Ordering::Relaxed);
+}
+
+fn age_line(frames: f64) -> String {
+    let a: [[f64; 2]; 4] = std::array::from_fn(|i| std::array::from_fn(|j| AGE[i][j].swap(0, Ordering::Relaxed) as f64 / frames));
+    format!(
+        "windows' copies by the age of their page's mapping, per frame (refreshes / MB): mapped this frame or the last {:.0} / {:.2}, 2-30 frames ago {:.0} / {:.2}, older {:.0} / {:.2}, never mapped by a page-mapping copy {:.0} / {:.2}",
+        a[0][0], a[0][1] / 1048576.0, a[1][0], a[1][1] / 1048576.0, a[2][0], a[2][1] / 1048576.0, a[3][0], a[3][1] / 1048576.0
+    )
+}
 fn page_line(frames: f64) -> String {
     let v: [f64; 10] = std::array::from_fn(|i| PAGE_MAPS[i].swap(0, Ordering::Relaxed) as f64 / frames);
     let k: [f64; 5] = std::array::from_fn(|i| KINDS[i].swap(0, Ordering::Relaxed) as f64 / frames);
@@ -312,6 +360,7 @@ pub(crate) fn line(frames: f64) {
         unknown[0] as f64 / frames
     );
     tracing::info!("rodie: {}", page_line(frames));
+    tracing::info!("rodie: {}", age_line(frames));
     let windows = window_line(frames);
     if !windows.is_empty() {
         tracing::info!("rodie: windows (title memory no buffer covers) copied to the card per frame by the title's code that allocated or mapped it: {windows}");
