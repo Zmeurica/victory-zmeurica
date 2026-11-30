@@ -38,6 +38,36 @@ static BUFFERS: Mutex<BTreeMap<u64, (u64, Site)>> = Mutex::new(BTreeMap::new());
 /// start: buffers made, their bytes.
 static COPIED: Mutex<Option<HashMap<Site, [u64; 4]>>> = Mutex::new(None);
 
+
+/// Title memory by the start of each allocation (`XMemVirtualAlloc`, kind
+/// 0) or mapping (`XMemMapPhysicalPages`, kind 1): the end and the site.
+/// Copies of memory no buffer covers (windows) are counted to the newest
+/// mapping that covers them, else to the allocation.
+static REGIONS: [Mutex<BTreeMap<u64, (u64, Site)>>; 2] = [const { Mutex::new(BTreeMap::new()) }; 2];
+
+/// Per site of [`REGIONS`] since the last line: refreshes and bytes, kind.
+static WINDOW_COPIED: Mutex<Option<HashMap<(u8, Site), [u64; 2]>>> = Mutex::new(None);
+
+/// The title allocated (`kind` 0) or mapped pages into (1) `[start, start + len)`.
+pub(crate) fn region(start: u64, len: u64, kind: u8) {
+    if !on() || len == 0 {
+        return;
+    }
+    let Some(site) = title_site() else { return };
+    let mut regions = REGIONS[usize::from(kind.min(1))].lock().unwrap_or_else(|e| e.into_inner());
+    // (A mapping over pages mapped before: the newest says.)
+    let end = start + len;
+    let covered: Vec<u64> = regions.range(start..end).map(|(s, _)| *s).collect();
+    for s in covered {
+        regions.remove(&s);
+    }
+    regions.insert(start, (end, site));
+}
+
+fn region_site(kind: usize, at: u64) -> Option<Site> {
+    let regions = REGIONS[kind].lock().unwrap_or_else(|e| e.into_inner());
+    regions.range(..=at).next_back().filter(|(_, (end, _))| at < *end).map(|(_, (_, site))| *site)
+}
 /// Refreshes counted to no known buffer since the last line, and bytes.
 static UNKNOWN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -142,8 +172,42 @@ pub(crate) fn copied(at: u64, bytes: u64) {
         None => {
             UNKNOWN[0].fetch_add(1, Ordering::Relaxed);
             UNKNOWN[1].fetch_add(bytes, Ordering::Relaxed);
+            // A window: to the mapping of its pages, else its allocation.
+            let found = region_site(1, at).map(|s| (1u8, s)).or_else(|| region_site(0, at).map(|s| (0u8, s)));
+            if let Some(key) = found {
+                let mut w = WINDOW_COPIED.lock().unwrap_or_else(|e| e.into_inner());
+                let e = w.get_or_insert_with(HashMap::new).entry(key).or_insert([0; 2]);
+                e[0] += 1;
+                e[1] += bytes;
+            }
         }
     }
+}
+
+/// The windows' part of [`line`]: the allocations and mappings the most
+/// bytes of windows were copied for.
+fn window_line(frames: f64) -> String {
+    let mut sites: Vec<((u8, Site), [u64; 2])> = {
+        let mut w = WINDOW_COPIED.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = w.take() else { return String::new() };
+        map.into_iter().collect()
+    };
+    sites.sort_by_key(|(_, v)| std::cmp::Reverse(v[1]));
+    sites
+        .iter()
+        .take(10)
+        .map(|((kind, s), v)| {
+            format!(
+                "{} +{:#x} <- +{:#x} {:.2} MB in {:.0} refreshes",
+                if *kind == 1 { "mapped at" } else { "allocated at" },
+                s.offset,
+                s.then,
+                v[1] as f64 / frames / 1048576.0,
+                v[0] as f64 / frames
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// The line: the sites the most bytes were copied for, per frame.
@@ -186,6 +250,10 @@ pub(crate) fn line(frames: f64) {
         unknown[1] as f64 / frames / 1048576.0,
         unknown[0] as f64 / frames
     );
+    let windows = window_line(frames);
+    if !windows.is_empty() {
+        tracing::info!("rodie: windows (title memory no buffer covers) copied to the card per frame by the title's code that allocated or mapped it: {windows}");
+    }
 }
 
 #[cfg(test)]

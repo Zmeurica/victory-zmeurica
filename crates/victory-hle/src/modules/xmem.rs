@@ -196,6 +196,7 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if !at.is_null() {
         victory_gpu::title_memory_kind(at as usize, size, asked);
+        victory_gpu::rodie_region(at as u64, size as u64, 0);
     }
     note_protection(asked, kind, flags, at as usize, size);
     at
@@ -1390,7 +1391,11 @@ pub extern "system" fn XMemMapPhysicalPages(
     n: usize,
     pages: *const usize,
 ) -> *mut c_void {
-    map_pages(address, n, pages, lazy_views() || soft_views() & SOFT_POOL != 0)
+    let mapped = map_pages(address, n, pages, lazy_views() || soft_views() & SOFT_POOL != 0);
+    if !mapped.is_null() && !pages.is_null() {
+        victory_gpu::rodie_region(address as u64, (n * PAGE) as u64, 1);
+    }
+    mapped
 }
 
 /// [`XMemMapPhysicalPages`]; `lazy`: views are mapped on the host when first

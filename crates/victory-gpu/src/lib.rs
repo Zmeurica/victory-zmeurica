@@ -187,3 +187,10 @@ pub use watch::{
     title_memory_reading, title_memory_remapped, title_memory_remapping, title_memory_splitting, title_memory_unmapping,
     title_memory_written, use_lazy_views, use_soft_views, writing as kernel_will_write,
 };
+
+/// Rodie's trace (`VICTORY_RODIE_TRACE=1`): title memory `[start, start +
+/// len)` was allocated (`kind` 0, `XMemVirtualAlloc`) or had pages mapped
+/// (1, `XMemMapPhysicalPages`) by the title code on the calling stack.
+pub fn rodie_region(start: u64, len: u64, kind: u8) {
+    rodie::region(start, len, kind);
+}
