@@ -48,7 +48,12 @@ Next target: the guards' lock (take it once per asking, keep checks that need no
    section under port 1 (54095929): the heap in place (185 MB, 2,390 fills a frame read out of
    it), **63.7 ms at 7,500 draws** (68.8 at 9k) against 67.3-70.5 for the runs before, median of
    medians 59 ms; colours right this time, the player found it a little smoother. (Whiplash, same
-   code, measured ports 1+2: 57-75 -> 53 ms on a 7900 XTX.)
+   code, measured ports 1+2: 57-75 -> 53 ms on a 7900 XTX.) **Ports 1 and 2 on by default since
+   2fbec212.**
+   Port 5 (`VICTORY_PORT_CBV=1`, ported from Whiplash in 8ed89a65, off by default): run 12:29 the
+   title itself crashed (its Breakpad report, no reason given) after 59 s, while a safehouse
+   scene prestreamed; the only title crash in the last 40 runs. Whiplash keeps it off too (~30 ms
+   slower in the city on their 7900 XTX). Left off; cause not looked for.
 3. Persistent list views across frames (vesper f8fa30f: 32768 slots, free list, idle sweep).
 
 ## Tuning results, 29 November night (test route, ms a frame per 1,000 draws on frames > 5k draws)
