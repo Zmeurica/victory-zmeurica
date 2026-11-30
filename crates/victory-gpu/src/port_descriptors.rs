@@ -37,11 +37,12 @@
 
 use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed, Release}};
 
-/// Whether renderer port #2 is on.
+/// Whether renderer port #2 is on (on by default since 30 November, with
+/// port #1; `VICTORY_PORT_DESCRIPTORS=0`: off).
 pub fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // Read once, here: the switch of renderer port #2.
-    *ON.get_or_init(|| std::env::var("VICTORY_PORT_DESCRIPTORS").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| std::env::var("VICTORY_PORT_DESCRIPTORS").map_or(!cfg!(test), |v| v.trim() != "0"))
 }
 
 /// What the patched stores read (`victory_loader::descriptor_sites`,
