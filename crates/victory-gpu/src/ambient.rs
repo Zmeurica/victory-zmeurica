@@ -169,6 +169,19 @@ fn rt_air() -> bool {
     *ON.get_or_init(|| air() > 0.0 && std::env::var_os("VICTORY_RT_AIR").is_none_or(|v| v != "0"))
 }
 
+/// `VICTORY_RT_FLOOR=1` (off by default): with the title's rays running
+/// ([`rt_air`]), the diffuse light their probes resolve is also raised to
+/// the estimate where it is darker (and bounded by four times it), as
+/// without rays. Why: indoors the rays leave rooms too dark (run of 30
+/// November 17:25, Jason's house with Whiplash's lighting fix); the title's
+/// exposure then opens up for the dark room, the windows burn out and its
+/// glare and lens flares spread over the picture (a white haze, star
+/// shapes, rainbow streaks), while outdoors looks right.
+fn rt_floor() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_FLOOR").is_some_and(|v| v == "1"))
+}
+
 /// `VICTORY_AMBIENT_SPECULAR=<share>[,<sky>]`: reflections whose rays found
 /// nothing take `share` of the estimate along the reflected direction
 /// instead of the sky's light; `sky` (0 to 1, 0 if not given) of them stays
@@ -1001,6 +1014,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         return false;
     }
     let (level, constant) = match (role, set(), specular()) {
+        (Role::Resolve, Set::Estimate(level), _) if rays && rt_floor() => (level, 0.0),
         _ if rays => (0.0, 0.0),
         (Role::Miss, _, Some(s)) => (s.share, s.sky),
         (Role::Miss, _, None) => return false,
@@ -1073,7 +1087,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     GATHERED.store(true, Ordering::Relaxed);
                 }
                 // (With the title's rays their light stays as it is.)
-                if !rays {
+                if !rays || rt_floor() {
                     run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
                 }
             }
