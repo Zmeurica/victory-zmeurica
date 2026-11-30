@@ -11386,6 +11386,12 @@ impl Meter {
             1 => format!(" | VIctory-NVIDIA {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame"),
             per => format!(" | VIctory-NVIDIA {fps:.0} fps (frame gen {:.0} fps) {ms:.1} ms/frame {draws:.0} draws/frame", fps * f64::from(per)),
         };
+        // The process's processor use since the last caption, of all logical
+        // processors (100 %: every one busy).
+        let text = match process_cpu_percent() {
+            Some(cpu) => format!("{text} CPU {cpu:.0}%"),
+            None => text,
+        };
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
@@ -13856,3 +13862,26 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     }
 }
 
+
+/// This process's processor time since the last call, as a share of all the
+/// logical processors' time in that while (`None` the first time).
+#[cfg(windows)]
+fn process_cpu_percent() -> Option<f64> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    static LAST: Mutex<Option<(std::time::Instant, u64)>> = Mutex::new(None);
+    let mut t: [FILETIME; 4] = unsafe { std::mem::zeroed() };
+    let [a, b, c, d] = &mut t;
+    // SAFETY: our own process; out pointers to the structures above.
+    if unsafe { GetProcessTimes(GetCurrentProcess(), a, b, c, d) } == 0 {
+        return None;
+    }
+    let of = |f: &FILETIME| u64::from(f.dwHighDateTime) << 32 | u64::from(f.dwLowDateTime);
+    let busy = of(&t[2]) + of(&t[3]);
+    let now = std::time::Instant::now();
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let before = last.replace((now, busy))?;
+    let wall = now.duration_since(before.0).as_nanos() as f64 / 100.0;
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
+    (wall > 0.0).then(|| busy.saturating_sub(before.1) as f64 / wall / cores * 100.0)
+}
