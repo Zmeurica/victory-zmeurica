@@ -253,6 +253,20 @@ World, ~4,000-5,000 draws, ~13-14 fps (70-80 ms a frame):
 - No harmful sleeps: the ones in the code are in tests or background threads; frame.rs is the
   console's frame clock.
 
+Profile of 30 November (diag build, `target\profiles\route.txt`, ~8,000-9,000 draws, ~85 ms):
+
+- Card 37% busy, idle 55 ms a frame behind the submitting thread. That thread: 83 ms preparing,
+  refreshes 36 ms (9,600 a frame, 8,500 known to copy nothing), copies/fills 14, card copies 10.
+- Guards: ~200 askings a frame, 80 ms waited for the guards' lock (all threads) against 17 ms
+  held: refresh helpers queue on it (`guard_parts_in`), the submitting thread waits for them in
+  `shadow::wide` (16% of its samples). Also: GetWriteWatch ~6%, `nothing_new_in_journal` 4.6%,
+  `soft_read` memcpy 4%, texture hash 2%.
+- A/B in one run (`VICTORY_AB=10,VICTORY_GUARD_SPIN,VICTORY_GUARD_HOT`, `GUARD_HOT=200`):
+  spinning 30 us for the lock ~1 ms better at most (noise); `GUARD_HOT=200` much worse
+  (~145 ms against ~79 ms): leaving hot blocks open copies them at every refresh, and that costs
+  far more than guarding them. So copying more is not the way: in place (no copy, no guard) is.
+- Symbolizer for profiles: scratchpad `sym` (dbghelp, prints function and line per rva).
+
 This is the unified-memory cost: the layer keeps title memory in sync between RAM and VRAM.
 The large fix is to keep title memory on the card and copy back only pages the CPU touches.
 

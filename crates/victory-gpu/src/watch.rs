@@ -2300,12 +2300,25 @@ fn guards() -> GuardsHeld {
 /// takes it as soon as it is free. Spinning 50 µs (run of 29 November, 15:03)
 /// did not help: the faults still waited ~90 µs each, behind bursts of
 /// other faults rather than a slow wake, so it is off by default.
+///
+/// Named in `VICTORY_AB` as `VICTORY_GUARD_SPIN` (diagnostics builds): on and
+/// off by phase, with the microseconds given, or 30.
 fn guard_spin() -> std::time::Duration {
-    static SPIN: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
-    *SPIN.get_or_init(|| {
-        let us = std::env::var("VICTORY_GUARD_SPIN_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
-        std::time::Duration::from_micros(us)
-    })
+    static SPIN: std::sync::OnceLock<(std::time::Duration, Option<u32>)> = std::sync::OnceLock::new();
+    let &(spin, _bit) = SPIN.get_or_init(|| {
+        let us = std::env::var("VICTORY_GUARD_SPIN_US").ok().and_then(|v| v.trim().parse().ok());
+        #[cfg(feature = "diagnostics")]
+        let bit = crate::ab::bit("VICTORY_GUARD_SPIN");
+        #[cfg(not(feature = "diagnostics"))]
+        let bit = None;
+        let us = us.or(bit.map(|_| 30)).unwrap_or(0);
+        (std::time::Duration::from_micros(us), bit)
+    });
+    #[cfg(feature = "diagnostics")]
+    if _bit.is_some_and(|bit| !crate::ab::on(bit)) {
+        return std::time::Duration::ZERO;
+    }
+    spin
 }
 
 /// The guards' lock held ([`guards`]): its hold time is counted, by the
