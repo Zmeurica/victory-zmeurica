@@ -152,6 +152,7 @@ pub(crate) fn place_process() {
     ONCE.call_once(|| {
         let Some((big, rest)) = halves() else {
             tracing::info!("no larger cache on a part of 16 logical processors or more: the process is not placed");
+            place_lane();
             return;
         };
         let sets = cpu_sets();
@@ -205,6 +206,64 @@ pub(crate) fn place_process() {
             tracing::warn!(%error, "the runtime's background compiles stay on the frames' cores");
         }
     });
+}
+
+/// Whether the submitting thread has a core of its own where all cores are
+/// alike and share one cache (`VICTORY_LANE_CORE=1`; off by default; after
+/// Whiplash's switch of that name, which asks for it only where cores differ
+/// and so did nothing on a Ryzen 7 5800XT): the last physical core of the
+/// best class, both its logical processors, is the submitting thread's, and
+/// the process's other threads (the title's among them) run on the rest. That
+/// thread is the one a frame waits for (~58 ms of a ~65 ms frame here), and
+/// shared its core's units with whatever ran beside it.
+fn lane_core() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LANE_CORE").is_some_and(|v| v == "1"))
+}
+
+/// The set ids of [`lane_core`]'s core once [`place_lane`] gave it.
+static LANE: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+
+/// The sets (id, class, logical processor, core index) of one core of the
+/// best class, the last, and all the others; `None` with fewer than six such
+/// cores.
+fn one_core(sets: &[(u32, u8, u8, u8)]) -> Option<(Vec<u32>, Vec<u32>)> {
+    let best = sets.iter().map(|s| s.1).max()?;
+    let mut cores: Vec<u8> = sets.iter().filter(|s| s.1 == best).map(|s| s.3).collect();
+    cores.sort_unstable();
+    cores.dedup();
+    let core = *cores.last().filter(|_| cores.len() >= 6)?;
+    let of = |own: bool| sets.iter().filter(|s| (s.3 == core) == own).map(|s| s.0).collect();
+    Some((of(true), of(false)))
+}
+
+/// [`lane_core`]: the process on every core but one, which the submitting
+/// thread is given in [`keep_submit_core`]. Not where the process was started
+/// with an affinity mask.
+fn place_lane() {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask, SetProcessDefaultCpuSets};
+    if !lane_core() {
+        return;
+    }
+    let sets = cpu_sets();
+    let Some((own, others)) = one_core(&sets) else {
+        tracing::info!("VICTORY_LANE_CORE: fewer than six cores of the best class, nothing given");
+        return;
+    };
+    let every = sets.iter().fold(0usize, |m, s| m | 1 << s.2);
+    let (mut ours, mut all) = (0usize, 0usize);
+    // SAFETY: this process's own masks.
+    if unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut ours, &mut all) } != 0 && ours & every != every {
+        tracing::warn!(mask = %format!("{ours:#x}"), "VICTORY_LANE_CORE: the process was started with an affinity mask, nothing given");
+        return;
+    }
+    // SAFETY: our own process and a list of the system's own set ids.
+    if unsafe { SetProcessDefaultCpuSets(GetCurrentProcess(), others.as_ptr(), others.len() as u32) } == 0 {
+        tracing::warn!(error = %std::io::Error::last_os_error(), "VICTORY_LANE_CORE: the process could not be kept off the core");
+        return;
+    }
+    tracing::info!(core = ?own, others = others.len(), "the submitting thread gets a core of its own, the process the others (VICTORY_LANE_CORE)");
+    let _ = LANE.set(own);
 }
 
 /// The runtime's "D3D Background Thread"s (shaders compiled again, for minutes after pipelines are
@@ -305,6 +364,15 @@ pub(crate) fn keep_submit_core(what: &str) {
     };
     // SAFETY: our own thread.
     unsafe { SetThreadPriority(GetCurrentThread(), prio) };
+    if let Some(own) = LANE.get() {
+        // SAFETY: our own thread and the system's own set ids.
+        if unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), own.as_ptr(), own.len() as u32) } != 0 {
+            tracing::info!(what, sets = ?own, priority = prio, "submitting thread on a core of its own (VICTORY_LANE_CORE)");
+        } else {
+            tracing::warn!(what, error = %std::io::Error::last_os_error(), "could not give the submitting thread its core");
+        }
+        return;
+    }
     let id = SUBMIT_SET.load(std::sync::atomic::Ordering::Acquire);
     if id != 0 {
         let ids = [id];
@@ -431,6 +499,21 @@ impl Priority {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_lane_core_is_the_last_core_whole_where_there_are_six_or_more() {
+        // A Ryzen 7 5800XT: eight cores alike, two logical processors each.
+        let alike: Vec<(u32, u8, u8, u8)> = (0..16u32).map(|i| (256 + i, 0, i as u8, (i / 2) as u8)).collect();
+        let (own, others) = one_core(&alike).unwrap();
+        assert_eq!(own, [270, 271]);
+        assert_eq!(others.len(), 14);
+        assert!(!others.contains(&270) && !others.contains(&271));
+        // Four fast cores and slow ones: too few fast ones.
+        let few: Vec<(u32, u8, u8, u8)> =
+            (0..8u32).map(|i| (i, 1, i as u8, (i / 2) as u8)).chain((8..16u32).map(|i| (i, 0, i as u8, i as u8))).collect();
+        assert!(one_core(&few).is_none());
+        assert!(one_core(&[]).is_none());
+    }
 
     #[test]
     fn the_fast_cores_are_those_of_the_best_class_if_there_is_a_worse_one() {
