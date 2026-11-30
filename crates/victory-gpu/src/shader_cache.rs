@@ -81,6 +81,7 @@ fn build() -> [u8; 32] {
             "VICTORY_BVH_FENCES",
             "VICTORY_BVH_BOUNDS",
             "VICTORY_BVH_MISS",
+            "VICTORY_SHADOW_RAYS_LIT",
             "VICTORY_NAN_SCRUB",
             "VICTORY_THREAD_TICKET",
             // Read by the translator too (fxceless/victory-fork#1504): without
