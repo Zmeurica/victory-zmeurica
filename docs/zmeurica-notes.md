@@ -316,6 +316,33 @@ Profile of 30 November (diag build, `target\profiles\route.txt`, ~8,000-9,000 dr
 This is the unified-memory cost: the layer keeps title memory in sync between RAM and VRAM.
 The large fix is to keep title memory on the card and copy back only pages the CPU touches.
 
+### Profile of the submitting thread (30 November, afternoon)
+
+- `VICTORY_PROFILE` exists only in the diag build (`cargo build --profile diag -p victory
+  --features diagnostics`, `target\diag`); the release build ignores it. It writes its file
+  only at its end time, so keep the window short (`45,150,10,<file>`). Unwinding every
+  sampled thread crashed the title twice (`RtlVirtualUnwind`, access at address 5, while
+  `SFH_HRT_IG5_REPLACE_STEPS` prestreamed): it now walks only victory.exe, ntdll, kernel32,
+  kernelbase and win32u frames. Symbolize with the exe/pdb of that run (scratchpad `sym`),
+  not a rebuilt one.
+- Submitting thread, ~6,900 samples: 13 % idle in `Lane::serve` (nothing submitted),
+  58 % in `Host::submit` (of it ~10 % waiting for the `wide` helpers, 5 % `NtGetWriteWatch`,
+  4 % the sweep), ~20 % in amdxc64/D3D12Core (callers not walked). No single hot function.
+- The sweep's slot eviction looked over every slot of every heap each second
+  (`evictable_slots`, ~26 ms): now once every 4 s (`VICTORY_SLOT_EVICT_EVERY_MS`). Not measured.
+- `MakeResident` + mapped waits during play: ~110 a second, ~0.65 ms each (~70 ms a
+  second over the threads that make memory). The "new memory waited for" line now names
+  the lines that waited, to pick what to pool or enqueue (`EnqueueMakeResident`) next.
+- `VICTORY_LANE_CORE=1` + `VICTORY_JOIN_BARRIERS=1`: 66.4 ms at 7,500 draws (63.7 before),
+  barrier calls only 268 -> 237 a frame: no gain, both stay off. `VICTORY_WAIT_SPIN=300`:
+  67.5 (14 points): no gain.
+- The three title crashes of the day (port 5 run and two profile runs) all had
+  `SFH_HRT_IG5_REPLACE_STEPS` prestreaming; port 5 may not have been the cause.
+- After ~10 runs the PC's commit stood at 108.7 GB of 131 with every game closed and no
+  process holding it (a graphics driver restart freed nothing); the next run died with
+  "memory allocation failed" (error 1455). Check commit before and after one run after a
+  restart: if each run leaves gigabytes behind, that is a bug of ours to fix first.
+
 ## Open problems
 
 1. Distant trees and foliage flicker (appear/disappear). Not sync (Quality set did not help),

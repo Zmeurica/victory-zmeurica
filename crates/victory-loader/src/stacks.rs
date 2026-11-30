@@ -19,7 +19,7 @@ use windows_sys::Win32::System::Threading::{
     SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
 };
 
-use crate::crash::{MAX_FRAMES, locate, unwind_into};
+use crate::crash::{MAX_FRAMES, locate, unwind_into, unwind_ours_into};
 
 /// Reads `VICTORY_STACKS` and, if set, starts a thread that prints every
 /// thread's stack at each listed time (seconds from now).
@@ -172,7 +172,11 @@ pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
     // the unwinder's own.
     unsafe {
         if GetThreadContext(thread, &mut context.0) != 0 {
-            unwind_into(context.0, low, high, &mut frames);
+            if ours_only() {
+                unwind_ours_into(context.0, low, high, &mut frames);
+            } else {
+                unwind_into(context.0, low, high, &mut frames);
+            }
         }
         ResumeThread(thread);
     }
@@ -255,4 +259,18 @@ mod tests {
         assert_eq!(secs("30, 5,x,-2,inf,NaN,1e20"), [0.0, 5.0, 30.0]);
         assert!(schedule("").is_empty());
     }
+}
+
+/// Whether [`frames_of`] walks only this executable's frames (the sampling
+/// profiler sets it: see [`crate::crash::unwind_ours_into`]).
+static OURS_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn ours_only() -> bool {
+    OURS_ONLY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// From here on [`frames_of`] walks only this executable's frames.
+pub(crate) fn walk_ours_only() {
+    crate::crash::own_image();
+    OURS_ONLY.store(true, std::sync::atomic::Ordering::Relaxed);
 }

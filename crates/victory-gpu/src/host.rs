@@ -272,10 +272,12 @@ fn buffer_not_resident() -> D3D12_HEAP_FLAGS {
     if wait_resident_buffers() { not_resident() } else { D3D12_HEAP_FLAG_NONE }
 }
 
+#[track_caller]
 fn buffer_resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
     if wait_resident_buffers() { resident(device, object) } else { Ok(()) }
 }
 
+#[track_caller]
 fn buffer_mapped(device: &ID3D12Device) -> windows::core::Result<()> {
     if wait_resident_buffers() { mapped(device) } else { Ok(()) }
 }
@@ -299,6 +301,7 @@ unsafe impl Send for Aside {}
 /// for so far are done, and waited for. (`MakeResident` came back before
 /// that: run n11 was lost as n08 was with it alone.) Best done off a hot
 /// path: a tenth of a millisecond to some.
+#[track_caller]
 pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
     static ASIDE: Mutex<Option<Aside>> = Mutex::new(None);
     if !wait_resident() {
@@ -362,6 +365,7 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
     MAPPED[0].fetch_add(1, Ordering::Relaxed);
     MAPPED[1].fetch_add(us, Ordering::Relaxed);
     MAPPED[2].fetch_max(us, Ordering::Relaxed);
+    wait_site(std::panic::Location::caller(), true, us);
     let n = MAPPED[0].load(Ordering::Relaxed);
     if n == 1 || n.is_multiple_of(200) {
         tracing::info!(
@@ -377,6 +381,7 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
 static MAPPED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// New memory (made with [`not_resident`]) is resident when this returns.
+#[track_caller]
 pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
     if !wait_resident() {
         return Ok(());
@@ -389,14 +394,16 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
     RESIDENT[0].fetch_add(1, Ordering::Relaxed);
     RESIDENT[1].fetch_add(us, Ordering::Relaxed);
     RESIDENT[2].fetch_max(us, Ordering::Relaxed);
+    wait_site(std::panic::Location::caller(), false, us);
     static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = RESIDENT[0].load(Ordering::Relaxed);
     if n >= 1000 * (SAID.load(Ordering::Relaxed) + 1) {
         SAID.store(n / 1000, Ordering::Relaxed);
         tracing::info!(
-            "new memory waited for (VICTORY_WAIT_RESIDENT=0: not), since the start: {n} times, {:.1} ms, the longest {:.1} ms",
+            "new memory waited for (VICTORY_WAIT_RESIDENT=0: not), since the start: {n} times, {:.1} ms, the longest {:.1} ms; by the line that made it: {}",
             RESIDENT[1].load(Ordering::Relaxed) as f64 / 1000.0,
-            RESIDENT[2].load(Ordering::Relaxed) as f64 / 1000.0
+            RESIDENT[2].load(Ordering::Relaxed) as f64 / 1000.0,
+            wait_sites()
         );
     }
     made
@@ -404,6 +411,38 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
 
 /// Times, microseconds and the longest of [`resident`].
 static RESIDENT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// The waits of [`mapped`] and [`resident`] by the line that asked for them
+/// (times, microseconds), for their lines: which memory made during play
+/// costs the waiting (~110 a second on the test route, ~0.65 ms each).
+static WAIT_SITES: Mutex<Vec<(&'static std::panic::Location<'static>, bool, u64, u64)>> = Mutex::new(Vec::new());
+
+fn wait_site(at: &'static std::panic::Location<'static>, mapping: bool, us: u64) {
+    let mut sites = WAIT_SITES.lock().unwrap_or_else(|e| e.into_inner());
+    match sites.iter_mut().find(|s| std::ptr::eq(s.0, at) && s.1 == mapping) {
+        Some(s) => {
+            s.2 += 1;
+            s.3 += us;
+        }
+        None => sites.push((at, mapping, 1, us)),
+    }
+}
+
+/// The sites of [`wait_site`], the costliest first.
+fn wait_sites() -> String {
+    let mut sites = WAIT_SITES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    sites.sort_by_key(|s| std::cmp::Reverse(s.3));
+    sites
+        .iter()
+        .take(8)
+        .map(|(at, mapping, n, us)| {
+            let file = at.file().rsplit(['\\', '/']).next().unwrap_or("");
+            let what = if *mapping { "mapped" } else { "resident" };
+            format!("{file}:{} {what} {n}x {:.1} ms", at.line(), *us as f64 / 1000.0)
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
 
 /// Whether memory the card was given stays with it while there is room (on
 /// by default; `VICTORY_KEEP_FREED=0`: it is given back as before). A shader

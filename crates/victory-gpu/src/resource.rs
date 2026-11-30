@@ -3149,6 +3149,21 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
     let Some(cutoff) = cutoff else {
         return;
     };
+    // The look over every slot of every heap (`evictable_slots`) took ~26
+    // ms at each sweep, once a second, on the submitting thread (profile of
+    // 30 November: 2.6 % of its time, one frame held up each second); a
+    // pass lets go of up to `cap` at once, so one every few seconds keeps
+    // the card under its line as well (`VICTORY_SLOT_EVICT_EVERY_MS`, 4000).
+    static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let every = *EVERY.get_or_init(|| {
+        std::env::var("VICTORY_SLOT_EVICT_EVERY_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4000)
+    });
+    static LAST_LOOK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let last = LAST_LOOK.load(Relaxed);
+    if last != 0 && now_ms < last + every {
+        return;
+    }
+    LAST_LOOK.store(now_ms, Relaxed);
     // Held to the end: a texture leaves the table before it is freed, under
     // this lock (`Drop for Resource`).
     let all = textures();

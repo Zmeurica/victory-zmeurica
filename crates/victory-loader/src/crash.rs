@@ -700,6 +700,83 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
     }
 }
 
+/// The bounds of this executable's image (victory.exe), whose unwind data
+/// we compiled ourselves.
+/// The images whose unwind data the sampling profiler trusts: this
+/// executable (victory.exe, built here) and the system's own modules the
+/// submitting thread waits and calls in (base, end).
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn own_image() -> &'static [(u64, u64)] {
+    static OWN: std::sync::OnceLock<Vec<(u64, u64)>> = std::sync::OnceLock::new();
+    OWN.get_or_init(|| {
+        let names: [*const u16; 5] = [
+            std::ptr::null(),
+            windows_sys::w!("ntdll.dll"),
+            windows_sys::w!("kernel32.dll"),
+            windows_sys::w!("kernelbase.dll"),
+            windows_sys::w!("win32u.dll"),
+        ];
+        names
+            .iter()
+            .filter_map(|&name| {
+                // SAFETY: a loaded module's base; its PE headers are mapped
+                // for the life of the process.
+                unsafe {
+                    let base = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(name) as *const u8;
+                    if base.is_null() {
+                        return None;
+                    }
+                    let pe = base.add((base.add(0x3c) as *const u32).read_unaligned() as usize);
+                    // IMAGE_NT_HEADERS64: optional header at +0x18, SizeOfImage at +0x38 in it.
+                    let size = (pe.add(0x18 + 0x38) as *const u32).read_unaligned();
+                    Some((base as u64, base as u64 + u64::from(size)))
+                }
+            })
+            .collect()
+    })
+}
+
+/// [`unwind_into`] for the sampling profiler: it walks only frames of the
+/// images of [`own_image`] and stops at the first frame elsewhere (the
+/// title's images, the driver's, generated code), pushing that frame's
+/// address. Unwinding a suspended thread through other code crashed in
+/// `RtlVirtualUnwind` (an access at address 5, 30 November, twice in a
+/// minute).
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn unwind_ours_into(context: CONTEXT, low: usize, high: usize, frames: &mut Vec<u64>) {
+    let trusted = own_image();
+    let inside = |rip: u64| trusted.iter().any(|&(from, to)| (from..to).contains(&rip));
+    let mut aligned = Aligned16(context);
+    let context = &mut aligned.0;
+    frames.push(context.Rip);
+    while frames.len() < MAX_FRAMES && inside(context.Rip) {
+        let rsp = context.Rsp as usize;
+        if rsp < low || rsp + 8 > high {
+            break;
+        }
+        let mut image = 0;
+        // SAFETY: looks up the function table entry covering `Rip`.
+        let entry = unsafe { RtlLookupFunctionEntry(context.Rip, &mut image, null_mut()) };
+        if entry.is_null() || !inside(image) {
+            // A leaf function (a system call's stub among them): its
+            // return address at `rsp`.
+            // SAFETY: `rsp` is inside the thread's stack.
+            context.Rip = unsafe { (rsp as *const u64).read() };
+            context.Rsp += 8;
+        } else {
+            let (mut data, mut frame) = (null_mut(), 0);
+            // SAFETY: `entry` belongs to a trusted image; the context is our copy.
+            unsafe {
+                RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, context.Rip, entry, context, &mut data, &mut frame, null_mut())
+            };
+        }
+        if context.Rip == 0 {
+            break;
+        }
+        frames.push(context.Rip);
+    }
+}
+
 /// `module+rva`, or the bare address.
 pub fn locate(address: usize) -> String {
     module_of(address).unwrap_or_else(|| format!("{address:#x}"))
