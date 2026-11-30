@@ -75,3 +75,20 @@ Open questions before coding:
   page uploaded again, which the guards can tell), or only before;
 - what the GPU writes there (render targets, compute outputs) and who reads it back;
 - D3D12 limits: a 16 GB reserved buffer and the tile-mapping call rate.
+
+## Are the pages written after they are mapped? Yes (run of 30 November 23:46)
+
+Window copies per frame by how long ago their page was mapped (walking and driving):
+
+| Page mapped | MB copied a frame |
+|---|---|
+| this frame or the last | 0.0-0.1 |
+| 2-30 frames ago | 0.0-0.6 |
+| **longer ago** | **4.9-16.9** (71-174 refreshes) |
+| never by a page-mapping copy | 0.8-1.7 |
+
+The copies are not of pages arriving: they are of pages the title keeps writing long after
+it mapped them — per-frame data living in the tile pool. So port 6 as designed (upload a
+page once, when it is mapped) would not remove them. What removes them is the writers
+writing where the card reads: the next step is to name the title code that writes these
+pages (the guards' write faults carry the writer's address).
