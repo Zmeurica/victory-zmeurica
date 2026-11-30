@@ -4818,6 +4818,7 @@ impl Shadow {
                     let kind = usize::from(kind_of(from as u64));
                     BY_KIND[kind][0].fetch_add(1, Ordering::Relaxed);
                     BY_KIND[kind][1].fetch_add(copied as u64, Ordering::Relaxed);
+                    crate::rodie::copied(from as u64, copied as u64);
                     BY_KIND[kind][2].fetch_add(u64::from(watched == GUARDED), Ordering::Relaxed);
                 }
                 #[cfg(feature = "diagnostics")]

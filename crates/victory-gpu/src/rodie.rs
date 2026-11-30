@@ -1,0 +1,174 @@
+//! Rodie, step 0 (`docs/rodie-architecture.md`): which of the title's own
+//! code makes the buffers whose memory the layer copies to the card every
+//! frame (`VICTORY_RODIE_TRACE=1`; off by default).
+//!
+//! Each title buffer is noted when the title creates it (its title memory,
+//! and the first return address on the stack outside this executable: the
+//! title's code that called the device, as `module+offset`); each refresh
+//! that copies bytes of title memory to a card copy is counted to the
+//! buffer it lies in. A line every few seconds names the sites the most
+//! bytes are copied for. Those are the title's allocators to port first:
+//! give them memory the card uses as it is, and their copies go.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+/// `VICTORY_RODIE_TRACE=1`.
+pub(crate) fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RODIE_TRACE").is_some_and(|v| v == "1"))
+}
+
+/// A creation site: the module's base and the offset into it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Site {
+    module: usize,
+    offset: usize,
+}
+
+/// Title buffers by the start of their memory: the end and the site.
+static BUFFERS: Mutex<BTreeMap<u64, (u64, Site)>> = Mutex::new(BTreeMap::new());
+
+/// Per site since the last line: refreshes, bytes copied; and since the
+/// start: buffers made, their bytes.
+static COPIED: Mutex<Option<HashMap<Site, [u64; 4]>>> = Mutex::new(None);
+
+/// Refreshes counted to no known buffer since the last line, and bytes.
+static UNKNOWN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The first return address outside this executable on the calling
+/// thread's stack: the title's code that called the device.
+#[cfg(windows)]
+fn title_site() -> Option<Site> {
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+    use windows_sys::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW,
+        GetModuleHandleW,
+    };
+    // SAFETY: the handle of this process's executable.
+    let own = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
+    let mut frames = [std::ptr::null_mut(); 24];
+    // SAFETY: room for the frames asked for.
+    let n = unsafe { RtlCaptureStackBackTrace(1, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) };
+    for &frame in &frames[..usize::from(n)] {
+        let mut module = std::ptr::null_mut();
+        // SAFETY: looks up the module holding the address, no reference taken.
+        let found = unsafe {
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                frame as *const u16,
+                &mut module,
+            )
+        };
+        if found == 0 {
+            continue;
+        }
+        let module = module as usize;
+        if module != own {
+            return Some(Site { module, offset: frame as usize - module });
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn title_site() -> Option<Site> {
+    None
+}
+
+/// The title made a buffer over `[start, start + len)`.
+pub(crate) fn made(start: u64, len: u64) {
+    if !on() || len == 0 {
+        return;
+    }
+    let Some(site) = title_site() else { return };
+    BUFFERS.lock().unwrap_or_else(|e| e.into_inner()).insert(start, (start + len, site));
+    let mut copied = COPIED.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = copied.get_or_insert_with(HashMap::new).entry(site).or_insert([0; 4]);
+    entry[2] += 1;
+    entry[3] += len;
+}
+
+/// `bytes` of title memory at `at` were copied to a card copy.
+pub(crate) fn copied(at: u64, bytes: u64) {
+    if !on() || bytes == 0 {
+        return;
+    }
+    let site = {
+        let buffers = BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
+        buffers.range(..=at).next_back().filter(|(_, (end, _))| at < *end).map(|(_, (_, site))| *site)
+    };
+    match site {
+        Some(site) => {
+            let mut copied = COPIED.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = copied.get_or_insert_with(HashMap::new).entry(site).or_insert([0; 4]);
+            entry[0] += 1;
+            entry[1] += bytes;
+        }
+        None => {
+            UNKNOWN[0].fetch_add(1, Ordering::Relaxed);
+            UNKNOWN[1].fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The line: the sites the most bytes were copied for, per frame.
+pub(crate) fn line(frames: f64) {
+    if !on() || frames <= 0.0 {
+        return;
+    }
+    let mut sites: Vec<(Site, [u64; 4])> = {
+        let mut copied = COPIED.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = copied.as_mut() else { return };
+        let out = map.iter().map(|(s, v)| (*s, *v)).collect();
+        for v in map.values_mut() {
+            (v[0], v[1]) = (0, 0);
+        }
+        out
+    };
+    sites.sort_by_key(|(_, v)| std::cmp::Reverse(v[1]));
+    let all: u64 = sites.iter().map(|(_, v)| v[1]).sum();
+    let unknown = [0, 1].map(|i| UNKNOWN[i].swap(0, Ordering::Relaxed));
+    let top = sites
+        .iter()
+        .take(12)
+        .filter(|(_, v)| v[1] > 0)
+        .map(|(s, v)| {
+            format!(
+                "+{:#x} {:.2} MB in {:.0} refreshes ({} buffers, {} MB made)",
+                s.offset,
+                v[1] as f64 / frames / 1048576.0,
+                v[0] as f64 / frames,
+                v[2],
+                v[3] >> 20
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    tracing::info!(
+        "rodie: title memory copied to the card per frame by the title's code that made the buffer (VICTORY_RODIE_TRACE): {:.2} MB to known buffers, {:.2} MB in {:.0} refreshes to none; {top}",
+        all as f64 / frames / 1048576.0,
+        unknown[1] as f64 / frames / 1048576.0,
+        unknown[0] as f64 / frames
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn copies_are_counted_to_the_buffer_they_lie_in() {
+        let site = super::Site { module: 1, offset: 0x1234 };
+        super::BUFFERS.lock().unwrap().insert(0x1000, (0x2000, site));
+        let found = {
+            let b = super::BUFFERS.lock().unwrap();
+            b.range(..=0x1800u64).next_back().filter(|(_, (end, _))| 0x1800 < *end).map(|(_, (_, s))| *s)
+        };
+        assert!(found == Some(site));
+        let past = {
+            let b = super::BUFFERS.lock().unwrap();
+            b.range(..=0x2000u64).next_back().filter(|(_, (end, _))| 0x2000 < *end).map(|(_, (_, s))| *s)
+        };
+        assert!(past.is_none());
+    }
+}

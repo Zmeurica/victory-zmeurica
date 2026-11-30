@@ -60,6 +60,7 @@ mod inplace;
 #[cfg(windows)]
 mod port;
 mod port_cbv;
+mod rodie;
 #[cfg(windows)]
 mod land;
 #[cfg(windows)]
