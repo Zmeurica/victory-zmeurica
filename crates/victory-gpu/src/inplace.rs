@@ -393,7 +393,7 @@ fn private_part(address: u64, end: u64, cell: u64, cell_end: u64, unsized_ask: b
 /// could not be placed whole: the part of it around the ask that can
 /// ([`parts`]), as (buffer, start, bytes of title memory it stands for).
 pub(crate) fn place_within(address: u64, end: u64, cell: u64, len: u64, unsized_ask: bool) -> Option<(Placed, u64, u64)> {
-    if level() < 1 || !parts() {
+    if level() < 1 || !parts() || unsized_ask && !unsized_parts() {
         return None;
     }
     let cell_end = cell + len;
@@ -437,6 +437,19 @@ pub(crate) fn place_within(address: u64, end: u64, cell: u64, len: u64, unsized_
             None
         }
     }
+}
+
+/// Whether an ask without a length (a root view) is placed in part, its
+/// buffer reaching to the cell's end over the section's bytes
+/// (`VICTORY_INPLACE_UNSIZED=0`: such asks stay copies).
+///
+/// Why the switch: with the page pool in place, stretched triangles across
+/// Jason's kitchen (run of 30 November 01:49). Behind the run nothing was
+/// mapped when the part was made; a page the title maps there later is not
+/// what the buffer shows, which is the section's next bytes.
+fn unsized_parts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INPLACE_UNSIZED").is_none_or(|v| v != "0"))
 }
 
 /// Windows placed in part since the start, and their bytes.
