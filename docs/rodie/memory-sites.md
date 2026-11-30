@@ -49,3 +49,29 @@ another in one section for each range (as `xmem` already does for calls of up to
 under port 1), the in-place pool could open those ranges as they are and the copies would
 go. Tile mappings into heaps opened from memory remove the device, so mirroring the title's
 page table with D3D12 tiled resources over those heaps is not an option.
+
+## How the 16 GB space gets its pages (run of 30 November 23:35)
+
+`CopyPageMappingsBatchX` per frame while walking and driving: 3-30 batches, **no ranges of
+pool pages (kind 0)**; every page comes alone (kind 1, one page) — 12 to 102 pages a frame
+— or is unmapped (kind 2, 1-75 pages). Consecutive single pages are mostly not consecutive
+in the pool: e.g. 102 pages with 61 breaks (runs of ~1.7 pages). The title manages this
+space as a tile pool (64 KiB pages picked from a free list), as a virtual texture or sparse
+resource system does.
+
+So no in-layer trick makes these windows "one run of a section", and the copies of them
+(~26 MB a frame) stay as long as the layer mirrors title memory.
+
+## The port this calls for (port 6, design)
+
+Map the title's 16 GB GPU space the PC way: one D3D12 reserved (tiled) buffer over
+`0x500000000 + 16 GB`, its tiles in heaps of the card's own memory (normal heaps, which may
+take tile mappings). The title's page-mapping copies become `UpdateTileMappings` of that
+buffer; a pool page is uploaded into its tile when it is mapped (the moment the console's
+GPU starts to see it), ~60-100 pages = 4-6 MB a frame on this route, against ~26 MB of
+refreshes now. Views and windows in that space become views of the reserved buffer.
+Open questions before coding:
+- does the title's CPU write pool pages after mapping them (then those writes need the
+  page uploaded again, which the guards can tell), or only before;
+- what the GPU writes there (render targets, compute outputs) and who reads it back;
+- D3D12 limits: a 16 GB reserved buffer and the tile-mapping call rate.
