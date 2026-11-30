@@ -403,3 +403,9 @@ The large fix is to keep title memory on the card and copy back only pages the C
   The sender took ~19.6 submissions a frame but worked only 0.5 ms of them; the submitting
   thread stayed at 52-57 ms. No gain here: stays off.
 - VIctory-NVIDIA main is 1,953 commits ahead of this tree's base.
+- **ReBAR on the RX 9070 XT** (`VICTORY_WC_BAR=1 VICTORY_WINDOWS_BAR_MB=1024`, RT off, run of
+  30 November 17:47): GPU upload heaps supported, write-combined buffers placed there, but the
+  picture flashed white, then went black, and the title ended; copies stayed ~17 ms a frame
+  (57-75 ms frames). Not usable here: stays off.
+- **RT, all fixes on** (Whiplash's three, `VICTORY_RT_FLOOR`, dust knee; 69e6736b defaults):
+  indoors right, no haze or specks, ~76-96 ms a frame at 6,500-8,000 draws; some RT grain.
