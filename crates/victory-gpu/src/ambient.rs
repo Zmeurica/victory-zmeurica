@@ -1052,7 +1052,11 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[6] = views.depth_size[0];
     words[7] = views.depth_size[1];
     words[8] = 0.04f32.to_bits();
-    words[9] = 4.0f32.to_bits();
+    // (With the rays: a floor only, never a bound on their light: the
+    // estimate comes from the frame before, and where an object stood in
+    // it the bound left a dark trail behind it as the camera moved, run of
+    // 30 November 17:31.)
+    words[9] = if rays { 1.0e6f32 } else { 4.0f32 }.to_bits();
     words[10] = air().to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     words[12] = u32::from(chroma_scrub());
