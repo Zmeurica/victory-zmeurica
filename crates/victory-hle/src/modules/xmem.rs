@@ -746,7 +746,7 @@ fn section_chunk(n: usize) -> usize {
 }
 
 /// Whether the title's physical pages are made so that the GPU side can use
-/// them in place (`VICTORY_INPLACE_POOL=1`; off by default; from
+/// them in place (`VICTORY_INPLACE_POOL`; on unless `0`, measured 73.5 ms at 9,000 draws against 89-92; from
 /// MTrv0/VIctory-AMD-UM): sections committed whole, of [`pool_chunk`] pages
 /// at most. `victory-gpu` reads the same switch (`inplace::pool`), and
 /// `VICTORY_INPLACE` says what is then placed.
@@ -757,7 +757,7 @@ fn section_chunk(n: usize) -> usize {
 /// side opens is locked into the PC's memory whole (measured there on an RX
 /// 9070 XT: 512 MiB in 34 ms).
 fn pool_in_place() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_INPLACE_POOL").is_some_and(|v| v == "1"));
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_INPLACE_POOL").map_or(!cfg!(test), |v| v != "0"));
     *ON && !on_wine()
 }
 
