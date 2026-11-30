@@ -184,6 +184,54 @@ pub(crate) fn copied(at: u64, bytes: u64) {
     }
 }
 
+
+/// Page-mapping copies (`CopyPageMappings`) since the last line: batches,
+/// ranges of pool pages (kind 0), their pages, ranges by length (1, 2-3,
+/// 4-15, 16-63, 64 and more pages), batches whose ranges follow one
+/// another in the pool (one run), and the breaks in the others.
+static PAGE_MAPS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+
+/// A batch of a page-mapping copy: its pool ranges as (kind, first pool
+/// page, pages), in order.
+pub(crate) fn page_batch(ranges: &[(u32, u32, u32)]) {
+    if !on() {
+        return;
+    }
+    PAGE_MAPS[0].fetch_add(1, Ordering::Relaxed);
+    let mut next: Option<u32> = None;
+    let mut breaks = 0u64;
+    for &(kind, start, count) in ranges {
+        if kind != 0 {
+            continue;
+        }
+        PAGE_MAPS[1].fetch_add(1, Ordering::Relaxed);
+        PAGE_MAPS[2].fetch_add(u64::from(count), Ordering::Relaxed);
+        let bucket = match count {
+            0..=1 => 3,
+            2..=3 => 4,
+            4..=15 => 5,
+            16..=63 => 6,
+            _ => 7,
+        };
+        PAGE_MAPS[bucket].fetch_add(1, Ordering::Relaxed);
+        if next.is_some_and(|n| n != start) {
+            breaks += 1;
+        }
+        next = start.checked_add(count);
+    }
+    if breaks == 0 {
+        PAGE_MAPS[8].fetch_add(1, Ordering::Relaxed);
+    }
+    PAGE_MAPS[9].fetch_add(breaks, Ordering::Relaxed);
+}
+
+fn page_line(frames: f64) -> String {
+    let v: [f64; 10] = std::array::from_fn(|i| PAGE_MAPS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    format!(
+        "page-mapping copies per frame: {:.1} batches, {:.1} pool ranges of {:.0} pages; ranges by pages 1 / 2-3 / 4-15 / 16-63 / 64+: {:.1} / {:.1} / {:.1} / {:.1} / {:.1}; batches all one run of the pool {:.1}, breaks in the others {:.1}",
+        v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9]
+    )
+}
 /// The windows' part of [`line`]: the allocations and mappings the most
 /// bytes of windows were copied for.
 fn window_line(frames: f64) -> String {
@@ -252,6 +300,7 @@ pub(crate) fn line(frames: f64) {
         unknown[1] as f64 / frames / 1048576.0,
         unknown[0] as f64 / frames
     );
+    tracing::info!("rodie: {}", page_line(frames));
     let windows = window_line(frames);
     if !windows.is_empty() {
         tracing::info!("rodie: windows (title memory no buffer covers) copied to the card per frame by the title's code that allocated or mapped it: {windows}");

@@ -1322,6 +1322,10 @@ extern "system" fn copy_page_mappings(
         // SAFETY: each batch holds `count` ranges.
         let ranges = unsafe { std::slice::from_raw_parts(b.ranges, b.count as usize) };
         let mut at = b.destination;
+        if crate::rodie::on() {
+            let r: Vec<(u32, u32, u32)> = ranges.iter().map(|r| (r.kind, r.start, r.count)).collect();
+            crate::rodie::page_batch(&r);
+        }
         for r in ranges {
             let len = u64::from(r.count) * PAGE;
             let inside = |pages: u32| r.start.checked_add(pages).is_some_and(|e| e <= pool_pages);
