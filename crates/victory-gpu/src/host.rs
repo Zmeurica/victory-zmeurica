@@ -2514,6 +2514,55 @@ impl<T> Spare<T> {
 /// Scratch chunks no list holds.
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 
+/// Buffers on the card that lists made for one recording (placed constants,
+/// bytes between copies: [`HostList::uav_take`]) and are done with, kept
+/// for the next list that asks for one of the same size. Each was made new
+/// and freed again: ~125 a second on the test route, each waited for until
+/// resident and mapped (~0.9 ms: 13.5 s of waits in a two-minute run, 30
+/// November). `VICTORY_UAV_POOL=0`: made new each time, as before.
+static UAV_SPARE: Mutex<Spare<ID3D12Resource>> = Mutex::new(Spare::new());
+
+/// The most bytes [`UAV_SPARE`] keeps.
+const UAV_SPARE_MOST: u64 = 64 << 20;
+
+fn uav_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UAV_POOL").is_none_or(|v| v != "0"))
+}
+
+/// Taken from the pool / made new, since the last line.
+static UAV_TAKEN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// A list is done with `buffers` (every submission of it has run): kept
+/// for the next list, or freed past [`UAV_SPARE_MOST`].
+fn give_uav(buffers: Vec<(ID3D12Resource, u64)>) {
+    if buffers.is_empty() || !uav_pool() {
+        return;
+    }
+    let mut freed = Vec::new();
+    {
+        let mut spare = UAV_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        for (buffer, size) in buffers {
+            if let Some(back) = spare.give(buffer, size, UAV_SPARE_MOST) {
+                freed.push(back);
+            }
+        }
+    }
+    drop(freed);
+}
+
+/// The pool's line: buffers taken from it and made new per frame.
+pub(crate) fn uav_pool_line(frames: f64) {
+    let [taken, made] = [0, 1].map(|i| UAV_TAKEN[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    if taken + made > 0.0 {
+        let kept = UAV_SPARE.lock().unwrap_or_else(|e| e.into_inner()).bytes;
+        tracing::info!(
+            "card buffers of one recording per frame (VICTORY_UAV_POOL): {taken:.1} taken again, {made:.1} made new; {} KB kept",
+            kept >> 10
+        );
+    }
+}
+
 /// Whether [`HostList`] scratch chunks use CPU write-back (`L0`) memory
 /// instead of write-combined upload memory (on by default;
 /// `VICTORY_SCRATCH_WB=0`: write-combined upload heap, as before).
@@ -3059,6 +3108,10 @@ struct Deferred {
     /// Current per-recording GPU buffer `(buffer, capacity, used)` for
     /// inline placed constant snapshots ([`place`]).
     placed_cbv: Option<(ID3D12Resource, u64, u64)>,
+    /// Buffers on the card this recording used and is done with (placed
+    /// constants, bytes between copies) and their sizes: given back to
+    /// [`UAV_SPARE`] when the list is reset.
+    uav_back: Vec<(ID3D12Resource, u64)>,
 }
 
 impl Deferred {
@@ -4822,6 +4875,7 @@ fn late_line(frames: f64) {
     dynamic_wait_line(frames);
     crate::port::log(frames);
     crate::port_cbv::log(frames);
+    uav_pool_line(frames);
     crate::host::rec::line(frames);
     crate::picked::log(frames);
     #[cfg(feature = "diagnostics")]
@@ -7739,7 +7793,18 @@ impl HostList {
         self.upscale.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *self.deferred() = Deferred::default();
+        {
+            // Every submission of the list has run: its buffers on the card
+            // go back for the next list ([`UAV_SPARE`]).
+            let mut deferred = self.deferred();
+            let mut back = std::mem::take(&mut deferred.uav_back);
+            if let Some((buffer, cap, _)) = deferred.placed_cbv.take() {
+                back.push((buffer, cap));
+            }
+            *deferred = Deferred::default();
+            drop(deferred);
+            give_uav(back);
+        }
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_prelude_uploads.store(false, Ordering::Relaxed);
@@ -8882,6 +8947,29 @@ impl HostList {
     /// next clamp moves it back to unordered access.
     pub(crate) fn indirect_readable(&self, scratch: &ID3D12Resource) {
         self.deferred().indirect_readable = scratch.as_raw() as usize;
+    }
+
+    /// A buffer on the card of `size` bytes for this recording ([`UAV_SPARE`]
+    /// or new), in the common state; given back with [`HostList::uav_done`].
+    pub(crate) fn uav_take(&self, host: &Host, size: u64) -> Option<ID3D12Resource> {
+        if uav_pool()
+            && let Some(buffer) = UAV_SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size)
+        {
+            UAV_TAKEN[0].fetch_add(1, Ordering::Relaxed);
+            return Some(buffer);
+        }
+        UAV_TAKEN[1].fetch_add(1, Ordering::Relaxed);
+        host.uav_buffer(size)
+    }
+
+    /// This recording is done with `buffer` ([`HostList::uav_take`], `size`
+    /// bytes): held until the list is reset, then kept for the next list.
+    pub(crate) fn uav_done(&self, buffer: ID3D12Resource, size: u64) {
+        if uav_pool() {
+            self.deferred().uav_back.push((buffer, size));
+        } else {
+            self.keep(&buffer);
+        }
     }
 
     /// Keeps `object` alive until the list is reset.

@@ -327,7 +327,7 @@ impl HostList {
         };
         if cbv_slot.is_none() {
             let cap = alloc.max(64 << 10);
-            let buf = host.uav_buffer(cap)?;
+            let buf = self.uav_take(&host, cap)?;
             name(&buf, || "placed constants on the card".into());
             let old = {
                 let mut deferred = self.deferred();
@@ -336,16 +336,17 @@ impl HostList {
                         let at = *used;
                         *used += alloc;
                         cbv_slot = Some((existing.clone(), at, true));
-                        None
+                        // (Not used: back with the rest at the reset.)
+                        Some((buf, cap))
                     }
                     _ => {
                         cbv_slot = Some((buf.clone(), 0, false));
-                        deferred.placed_cbv.replace((buf, cap, alloc)).map(|(b, _, _)| b)
+                        deferred.placed_cbv.replace((buf, cap, alloc)).map(|(b, c, _)| (b, c))
                     }
                 }
             };
-            if let Some(old) = old {
-                self.keep(&old);
+            if let Some((old, size)) = old {
+                self.uav_done(old, size);
             }
         }
         let (cbv_buf, at, was_used) = cbv_slot?;
@@ -397,9 +398,10 @@ impl HostList {
 
     /// A buffer on the card for this recording alone.
     fn between(&self, host: &Host, len: u64) -> Option<ID3D12Resource> {
-        let buffer = host.uav_buffer(len.next_multiple_of(1 << 16))?;
+        let size = len.next_multiple_of(1 << 16);
+        let buffer = self.uav_take(host, size)?;
         name(&buffer, || "bytes between copies".into());
-        self.keep(&buffer);
+        self.uav_done(buffer.clone(), size);
         Some(buffer)
     }
 }
