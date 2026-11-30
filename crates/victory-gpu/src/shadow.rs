@@ -2629,6 +2629,33 @@ pub fn title_memory_kind(at: usize, len: usize, protect: u32) {
     all.insert(i, (at, end, kind));
 }
 
+/// Whether a big title buffer in memory of `kind` is placed in place with
+/// `VICTORY_INPLACE=3` (`VICTORY_INPLACE_KINDS`, a list of `wc`, `shared`,
+/// `cpu`, `none`; `wc` unless given): as the title marks its memory, the
+/// CPU writes write-combined memory and the GPU only reads it, so nothing a
+/// shader writes is in place; the others stay copies in the card's memory.
+/// With every kind (run of 30 November 02:06) glass had a white aura on and
+/// around it, also with the late wait off.
+fn in_place_kind(kind: u8) -> bool {
+    static KINDS_ON: std::sync::OnceLock<[bool; 4]> = std::sync::OnceLock::new();
+    let on = KINDS_ON.get_or_init(|| {
+        let text = std::env::var("VICTORY_INPLACE_KINDS").unwrap_or_else(|_| "wc".to_owned());
+        let mut on = [false; 4];
+        for word in text.split(',').map(|w| w.trim().to_ascii_lowercase()) {
+            match word.as_str() {
+                "none" => on[KIND_NONE as usize] = true,
+                "wc" => on[KIND_WC as usize] = true,
+                "shared" => on[KIND_SHARED as usize] = true,
+                "cpu" => on[KIND_CPU as usize] = true,
+                _ => {}
+            }
+        }
+        tracing::info!(?on, "title buffers in place by kind (none, wc, shared, cpu; VICTORY_INPLACE_KINDS)");
+        on
+    });
+    on.get(kind as usize).copied().unwrap_or(false)
+}
+
 /// The kind of title memory `at` lies in ([`title_memory_kind`]).
 pub(crate) fn kind_of(at: u64) -> u8 {
     let all = KINDS.read().unwrap_or_else(|e| e.into_inner());
@@ -2640,12 +2667,17 @@ pub(crate) fn kind_of(at: u64) -> u8 {
 /// copied, their bytes, and those the guards answered (view memory).
 pub(crate) static BY_KIND: [[AtomicU64; 3]; 4] = [const { [const { AtomicU64::new(0) }; 3] }; 4];
 
+/// Title buffers placed in place since the start, by kind ([`KIND_NONE`]...).
+static PLACED_KIND: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
 /// The frame line of [`BY_KIND`].
 pub(crate) fn by_kind_line(frames: f64) {
     let k: [[f64; 3]; 4] = std::array::from_fn(|i| std::array::from_fn(|j| BY_KIND[i][j].swap(0, Ordering::Relaxed) as f64 / frames));
+    let p: [u64; 4] = std::array::from_fn(|i| PLACED_KIND[i].load(Ordering::Relaxed));
     tracing::info!(
-        "refreshes by the kind of title memory, per frame (refreshes, MB, by the guards): unknown {:.0} / {:.1} / {:.0}; write-combined {:.0} / {:.1} / {:.0}; shared cached {:.0} / {:.1} / {:.0}; CPU-only {:.0} / {:.1} / {:.0}",
+        "refreshes by the kind of title memory, per frame (refreshes, MB, by the guards): unknown {:.0} / {:.1} / {:.0}; write-combined {:.0} / {:.1} / {:.0}; shared cached {:.0} / {:.1} / {:.0}; CPU-only {:.0} / {:.1} / {:.0}; title buffers in place since the start: {} / {} / {} / {}",
         k[0][0], k[0][1] / 1e6, k[0][2], k[1][0], k[1][1] / 1e6, k[1][2], k[2][0], k[2][1] / 1e6, k[2][2], k[3][0], k[3][1] / 1e6, k[3][2],
+        p[0], p[1], p[2], p[3],
     );
 }
 
@@ -5980,7 +6012,13 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // (`VICTORY_INPLACE=3`: big ones too, read by the card in the PC's
         // memory instead of a copy in its own: with
         // `VICTORY_CARD_BUFFERS_MIN_KB=64` every title buffer is big.)
-        if (!big || crate::inplace::level() >= 3) && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
+        // Only of the kinds of memory `VICTORY_INPLACE_KINDS` names
+        // ([`in_place_kind`]): all of them had the glass of Jason's house
+        // drawn with a white aura.
+        if (!big || crate::inplace::level() >= 3 && in_place_kind(kind_of(key.0)))
+            && let Some(placed) = crate::inplace::place_for(key.0, len, false)
+        {
+            PLACED_KIND[usize::from(kind_of(key.0)).min(3)].fetch_add(1, Ordering::Relaxed);
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
