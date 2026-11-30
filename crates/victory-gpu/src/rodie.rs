@@ -280,6 +280,61 @@ fn age_line(frames: f64) -> String {
         a[0][0], a[0][1] / 1048576.0, a[1][0], a[1][1] / 1048576.0, a[2][0], a[2][1] / 1048576.0, a[3][0], a[3][1] / 1048576.0
     )
 }
+
+/// Guard write faults by the writing instruction's address (inside the
+/// title image, as an offset; outside it, the address), counted lock-free
+/// from the fault handler: [writer, faults in the 16 GB GPU space, other].
+/// A writer's first fault on a guarded block opens it for the rest of the
+/// frame, so faults count blocks written, not bytes.
+const WRITERS: usize = 1024;
+static WRITER: [[AtomicU64; 3]; WRITERS] = [const { [const { AtomicU64::new(0) }; 3] }; WRITERS];
+
+/// The title's 16 GB GPU address space (`docs/rodie/memory-sites.md`).
+const GPU_SPACE: std::ops::Range<u64> = 0x5_0000_0000..0x9_0000_0000;
+
+/// A guard write fault at `at` by the instruction at `rip` (from the fault
+/// handler: no lock, no allocation).
+pub(crate) fn write_fault(at: usize, rip: usize) {
+    if !on() {
+        return;
+    }
+    let key = rip as u64;
+    let column = if GPU_SPACE.contains(&(at as u64)) { 1 } else { 2 };
+    let mut slot = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize % WRITERS;
+    for _ in 0..WRITERS {
+        let w = &WRITER[slot];
+        let owner = match w[0].compare_exchange(0, key, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => key,
+            Err(now) => now,
+        };
+        if owner == key {
+            w[column].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        slot = (slot + 1) % WRITERS;
+    }
+}
+
+fn writer_line(frames: f64) -> String {
+    let base = title_image().unwrap_or(0) as u64;
+    let mut rows: Vec<(u64, u64, u64)> = WRITER
+        .iter()
+        .filter_map(|w| {
+            let key = w[0].load(Ordering::Relaxed);
+            let (a, b) = (w[1].swap(0, Ordering::Relaxed), w[2].swap(0, Ordering::Relaxed));
+            (key != 0 && a + b > 0).then_some((key, a, b))
+        })
+        .collect();
+    rows.sort_by_key(|r| std::cmp::Reverse(r.1));
+    rows.iter()
+        .take(12)
+        .map(|&(key, gpu, other)| {
+            let at = if base != 0 && key >= base && key < base + (256 << 20) { format!("+{:#x}", key - base) } else { format!("{key:#x}") };
+            format!("{at} {:.1} blocks in the GPU space, {:.1} elsewhere", gpu as f64 / frames, other as f64 / frames)
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
 fn page_line(frames: f64) -> String {
     let v: [f64; 10] = std::array::from_fn(|i| PAGE_MAPS[i].swap(0, Ordering::Relaxed) as f64 / frames);
     let k: [f64; 5] = std::array::from_fn(|i| KINDS[i].swap(0, Ordering::Relaxed) as f64 / frames);
@@ -361,6 +416,7 @@ pub(crate) fn line(frames: f64) {
     );
     tracing::info!("rodie: {}", page_line(frames));
     tracing::info!("rodie: {}", age_line(frames));
+    tracing::info!("rodie: guard write faults per frame by the title's writing instruction (64 KiB blocks first written in a frame): {}", writer_line(frames));
     let windows = window_line(frames);
     if !windows.is_empty() {
         tracing::info!("rodie: windows (title memory no buffer covers) copied to the card per frame by the title's code that allocated or mapped it: {windows}");
