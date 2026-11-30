@@ -25,3 +25,27 @@ how the title writes the buffers afterwards (CPU every frame, once, or by the GP
 which fence or event the title waits on before rewriting them. A port gives that
 allocator memory the card uses in place and makes those waits follow the card's real
 completion.
+
+## The windows: the title's 16 GB GPU address space (run of 30 November 23:17)
+
+Copied windows by the allocation they lie in (mean over 123 lines):
+
+| Allocation (title sites) | Region | MB a frame |
+|---|---|---|
+| `+0x1e1d03e <- +0x1e0a375` | `0x500000000 + 0x400000000` (16 GB, protection 0x801, kind 0x42000, flags 0x3) | **26.0** |
+| `+0x1e1d4db <- +0x1e0a375` | `0x948a00000 + 0x4fd00000` (1,277 MB) | 0.2 |
+| `+0x1e1d186 <- +0x1e0a375` | `0x900000000 + 0x48a00000` (1,162 MB) | 0.07 |
+
+The 16 GB region is a reservation; its pages come from the physical pool through the
+title's page-mapping copies (`CopyPageMappings`: ~2,300 a second noted, none through
+`XMemMapPhysicalPages`), each page where the title's GPU page table puts it. The in-place
+pool cannot place windows there (8,172 turned down: "view memory or not one run of a
+section"), so they are copied, refreshed and watched: most of the frame's copying.
+
+What a port needs, from reverse engineering around `+0x1e0a375` / `+0x1e1d03e`: the
+title's GPU virtual-memory manager — how it picks pages for a range of the 16 GB space
+and when it issues the page-mapping copies. If it took physical pages that follow one
+another in one section for each range (as `xmem` already does for calls of up to 256 MB
+under port 1), the in-place pool could open those ranges as they are and the copies would
+go. Tile mappings into heaps opened from memory remove the device, so mirroring the title's
+page table with D3D12 tiled resources over those heaps is not an option.
