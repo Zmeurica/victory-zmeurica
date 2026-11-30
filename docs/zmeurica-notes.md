@@ -279,6 +279,12 @@ Profile of 30 November (diag build, `target\profiles\route.txt`, ~8,000-9,000 dr
   draws (median 70, p95 87; guards 93 askings, 30 ms). **On by default since then**
   (`VICTORY_INPLACE_POOL=0` / `VICTORY_INPLACE=0`: as before; `VICTORY_INPLACE_UNSIZED=1`:
   AMD-UM's way, with the triangles).
+- Title buffers in place: level 2 placed none (`CARD_BUFFERS_MIN_KB=64` makes every buffer over
+  64 KiB "big", which skipped in place). `VICTORY_INPLACE=3` places big ones too: 3,391 buffers
+  (319 MB), only 28 turned down (scattered pool pages); **68.4 ms at 7,933 draws** (median 62),
+  but glass objects get a white aura on and around them. With `VICTORY_LATE_WAIT=0` as well:
+  111.5 ms and the glass still wrong, so not the late wait. Level 3 stays off; cause unknown
+  (suspects: buffers shaders write, or what reads them through the card copies' paths).
 
 This is the unified-memory cost: the layer keeps title memory in sync between RAM and VRAM.
 The large fix is to keep title memory on the card and copy back only pages the CPU touches.
