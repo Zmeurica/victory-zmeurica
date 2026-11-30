@@ -159,12 +159,17 @@ pub fn loop_limit() -> u32 {
     })
 }
 
-/// Linear highlight knee for the measured small-particle material, off by default.
+/// Linear highlight knee for the measured small-particle material (VIctory-NVIDIA
+/// #2156): 0.012 by default here, `VICTORY_PARTICLE_KNEE=0` off.
 pub fn particle_knee() -> Option<f32> {
     static KNEE: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
     *KNEE.get_or_init(|| {
-        std::env::var("VICTORY_PARTICLE_KNEE").ok()?.parse::<f32>().ok()
-            .filter(|value| (0.0001..=1.0).contains(value))
+        match std::env::var("VICTORY_PARTICLE_KNEE") {
+            // On by default here (0.012, the PR's value): the moving white
+            // specks indoors gone on an RX 9070 XT, 30 November; `0`: off.
+            Err(_) => (!cfg!(test)).then_some(0.012),
+            Ok(v) => v.trim().parse::<f32>().ok().filter(|value| (0.0001..=1.0).contains(value)),
+        }
     })
 }
 

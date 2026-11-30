@@ -1281,11 +1281,11 @@ const SIZES: usize = usize::MAX - (9 << 33);
 
 
 /// Whether the index and vertex buffers the builder's leaf unpacking stage
-/// reads are made ready before it runs: `VICTORY_BVH_GEOMETRY=1`, off by
+/// reads are made ready before it runs: `VICTORY_BVH_GEOMETRY`, on by default
 /// default (see where [`geometry_records`] is used in [`ready`]).
 fn geometry_ready() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_GEOMETRY").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_GEOMETRY").is_none_or(|v| v != "0"))
 }
 
 /// The geometry records at `table` in title memory, while they look like
@@ -1367,11 +1367,11 @@ pub(crate) fn is_size_slot(at: u64, len: u64) -> bool {
 }
 
 /// Whether copies out of size slots are made once their list has run
-/// ([`is_size_slot`]): `VICTORY_SLOT_COPY_LATE=1`, off by default (at
+/// ([`is_size_slot`]): `VICTORY_SLOT_COPY_LATE`, on by default (`0`: at
 /// submission, as before).
 fn slot_copies_late() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SLOT_COPY_LATE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SLOT_COPY_LATE").is_none_or(|v| v != "0"))
 }
 /// Whether a submission that asks for the sizes of structures is waited for,
 /// and landed, before the title goes on (`VICTORY_BVH_SIZES_WAIT=1`; off).

@@ -169,7 +169,7 @@ fn rt_air() -> bool {
     *ON.get_or_init(|| air() > 0.0 && std::env::var_os("VICTORY_RT_AIR").is_none_or(|v| v != "0"))
 }
 
-/// `VICTORY_RT_FLOOR=1` (off by default): with the title's rays running
+/// `VICTORY_RT_FLOOR` (on by default; `0`: off): with the title's rays running
 /// ([`rt_air`]), the diffuse light their probes resolve is also raised to
 /// the estimate where it is darker (and bounded by four times it), as
 /// without rays. Why: indoors the rays leave rooms too dark (run of 30
@@ -179,7 +179,7 @@ fn rt_air() -> bool {
 /// shapes, rainbow streaks), while outdoors looks right.
 fn rt_floor() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_FLOOR").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_FLOOR").is_none_or(|v| v != "0"))
 }
 
 /// `VICTORY_AMBIENT_SPECULAR=<share>[,<sky>]`: reflections whose rays found

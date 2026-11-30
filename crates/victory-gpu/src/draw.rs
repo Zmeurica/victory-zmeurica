@@ -7428,7 +7428,7 @@ mod zero_alloc_tests {
 }
 
 /// Whether the structure builder's dispatches are kept apart by a barrier:
-/// `VICTORY_BVH_BARRIER=1`, off by default. Without it the stage that
+/// `VICTORY_BVH_BARRIER` (on by default; `0`: off). Without it the stage that
 /// answers a structure's compacted size could read the structure's header
 /// before the stage building it had stored its node count: the title sized
 /// the clone's target from the smaller answer and the clone ran over the
@@ -7437,5 +7437,5 @@ mod zero_alloc_tests {
 /// with `VICTORY_SLOT_COPY_LATE=1` as well, 0.
 fn builder_barrier() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BARRIER").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BARRIER").is_none_or(|v| v != "0"))
 }
