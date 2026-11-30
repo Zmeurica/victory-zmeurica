@@ -818,7 +818,8 @@ fn digest_one(bytes: &[u8]) -> Digest {
 
 
 /// Textures this big or bigger are hashed and read on several threads at
-/// once ([`digest`], [`copy_wide`]): `VICTORY_TEXTURE_WIDE` (on; `0`: one
+/// once ([`digest`], [`copy_wide`]): `VICTORY_TEXTURE_WIDE=1` (off by default: slower in an A/B of 30 November
+/// with ray tracing, kitchen 75.4 vs 73.1 ms, porch 83.7 vs 77.5; unset: one
 /// thread each, as before).
 ///
 /// Why: a submission's textures are refreshed several at a time, one
