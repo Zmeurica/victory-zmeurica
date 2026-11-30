@@ -266,6 +266,12 @@ Profile of 30 November (diag build, `target\profiles\route.txt`, ~8,000-9,000 dr
   (~145 ms against ~79 ms): leaving hot blocks open copies them at every refresh, and that costs
   far more than guarding them. So copying more is not the way: in place (no copy, no guard) is.
 - Symbolizer for profiles: scratchpad `sym` (dbghelp, prints function and line per rva).
+- **In place (unified memory step 2, c9ab48ed):** `VICTORY_INPLACE_POOL=1 VICTORY_INPLACE=1`
+  (port of AMD-UM: the page pool as committed sections of 64 MB the card opens as heaps, windows
+  placed on them whole or in part). Run of 30 November 01:39 (release): **73.5 ms at 9,000 draws**
+  against 89-92 (mean 69.7 ms at 7,884 draws against 86.7 at 7,859), median 69 / p95 90 against
+  79 / 122; guard askings 187 -> 86 a frame, guard time 78 -> 29 ms; 3,100 windows (1.1 GB) in
+  place, 63 sections opened, none refused, no lost device. Pictures: ask the owner.
 
 This is the unified-memory cost: the layer keeps title memory in sync between RAM and VRAM.
 The large fix is to keep title memory on the card and copy back only pages the CPU touches.
