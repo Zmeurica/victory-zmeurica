@@ -832,7 +832,7 @@ const WIDE_PIECE: usize = 1 << 20;
 
 fn texture_wide() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_WIDE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_WIDE").is_some_and(|v| v == "1"))
 }
 
 /// A 128-bit digest of `bytes` ([`digest_one`]); of a big texture
