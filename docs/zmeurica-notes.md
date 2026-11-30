@@ -388,3 +388,18 @@ The large fix is to keep title memory on the card and copy back only pages the C
 - TyuTheSavage/VIctory-Launcher: a launcher around an older VIctory-NVIDIA build; prebuilt exes
   that cannot be checked against its source; not needed.
 - Belobug/VIctory-Belobug-AMD and avatarmanz/VIctory-7900XTX: no longer on GitHub.
+
+### 30 November, evening: lights and foxhound's submission split
+
+- **Shadow rays without structures occluded** (593531c0, port of VIctory-NVIDIA 8e53c2c5,
+  stasadance; on): with RT off, `CS_RaytraceShadows*` rays that missed counted as lit, a grid of
+  white dots in the shade ("puricei"). The owner: "the game looks better".
+- **RT on:** 94.8 ms at 7,500 draws, ~94 at 9,000 (19 points, ~11 fps), against 59.7 / 65.1
+  off; fine outdoors, indoors a white haze with star glare and rainbow streaks. The air bound
+  now holds with the builder (c63cfaed, `VICTORY_RT_AIR`); not run yet.
+- **`VICTORY_SUBMIT_SPLIT=1` + `VICTORY_OFF_LINE=1`** (Biskwit's, via VIctory-NVIDIA, the reason
+  foxhound v0.8.2 is called fastest; picked as 7c0c2090..de437fb8, off by default), with
+  `VICTORY_RELAY=2 VICTORY_RELAY_COPY=1`: 68.0 ms at 7,500 draws (14 points) against 59.7.
+  The sender took ~19.6 submissions a frame but worked only 0.5 ms of them; the submitting
+  thread stayed at 52-57 ms. No gain here: stays off.
+- VIctory-NVIDIA main is 1,953 commits ahead of this tree's base.
