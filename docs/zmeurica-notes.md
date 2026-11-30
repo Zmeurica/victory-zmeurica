@@ -409,3 +409,22 @@ The large fix is to keep title memory on the card and copy back only pages the C
   (57-75 ms frames). Not usable here: stays off.
 - **RT, all fixes on** (Whiplash's three, `VICTORY_RT_FLOOR`, dust knee; 69e6736b defaults):
   indoors right, no haze or specks, ~76-96 ms a frame at 6,500-8,000 draws; some RT grain.
+
+### 30 November, night: RAM, other forks, the safehouse crash
+
+- **The PC's RAM ran at 2133 MHz** (G.Skill F4-3600C18, XMP off; eikkapine's panel showed it).
+  At 3200 (set by the owner in the BIOS): ray tracing on, porch toward the street ~8,500
+  draws, median 77.5 -> 64.2 / 58.9 / 63.1 ms in three runs (~13 -> ~16 fps). The biggest gain
+  of the day, no code. The kit is rated 3600.
+- **Forks compared with ray tracing at 3200** (porch, same ~8,500 draws, still 60 s):
+  zmeurica ~59-64 ms; eikkapine/victory-amd (its launcher's settings without its 1024 px
+  texture cap, the title's own upscaler) ~68 ms with 190-340 ms stalls while it still built
+  pipelines; VIctory-NVIDIA main (c71899d9) 6.5 s a frame while it built ~960 pipelines on an
+  empty cache (not measurable without `victory warm`); foxhound crashed at 40 s.
+- `VICTORY_TEXTURE_WIDE` (big textures hashed/read on several threads): slower in a
+  controlled A/B (kitchen 75.4 vs 73.1, porch 83.7 vs 77.5 ms), off.
+- **The safehouse crash** (`SFH_HRT_IG5_REPLACE_STEPS` streaming in, first minute after the
+  save loads; here three times, eikkapine once, foxhound once elsewhere): the title stops
+  drawing for ~30 s, then ends itself on purpose at title+0x23cf683, `mov dword [0],
+  0x4d8bd421` (its fatal path, a watchdog). `stalls.log` (47844e12) now records every
+  thread's stack after 8 s without a frame; not caught yet (two clean runs at 3200).
