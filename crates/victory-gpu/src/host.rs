@@ -6683,6 +6683,9 @@ impl Host {
         crate::copystat::submission_begins();
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
+        // Title buffers in place that shaders wrote go before this
+        // submission's steps ask for them again (`crate::shadow`).
+        crate::shadow::let_go_gpu_written();
         let mut stage = crate::timeline::span("submit: the submission lock");
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         // Upscalings these lists recorded, in submission order: the next

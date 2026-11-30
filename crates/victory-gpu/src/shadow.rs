@@ -2629,6 +2629,58 @@ pub fn title_memory_kind(at: usize, len: usize, protect: u32) {
     all.insert(i, (at, end, kind));
 }
 
+/// Whether a title buffer in place that shaders write is let go and made a
+/// copy (`VICTORY_INPLACE_WRITTEN_OUT=0`: kept in place). With
+/// `VICTORY_INPLACE=3` glass had a white aura: shaders' writes into title
+/// memory in place are seen by no other copy of those pages.
+fn in_place_written_out() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INPLACE_WRITTEN_OUT").is_none_or(|v| v != "0"))
+}
+
+/// 64 KiB pages of title buffers in place that shaders wrote: never placed
+/// again. And the buffers to let go at the next submission.
+static GPU_WRITTEN: Mutex<(std::collections::BTreeSet<u64>, Vec<(u64, u64)>)> =
+    Mutex::new((std::collections::BTreeSet::new(), Vec::new()));
+/// Title buffers let go for shaders' writes, since the start.
+static WRITTEN_OUT: AtomicU64 = AtomicU64::new(0);
+
+fn gpu_wrote_in_place(start: u64, len: u64) {
+    let mut w = GPU_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    if w.0.contains(&(start >> 16)) {
+        return; // noted already, let go or about to be
+    }
+    for page in start >> 16..=(start + len.max(1) - 1) >> 16 {
+        w.0.insert(page);
+    }
+    w.1.push((start, len));
+}
+
+/// Whether any page of `[start, start + len)` was written by shaders in place.
+fn gpu_written_pages(start: u64, len: u64) -> bool {
+    let w = GPU_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    !w.0.is_empty() && w.0.range(start >> 16..=(start + len.max(1) - 1) >> 16).next().is_some()
+}
+
+/// At a submission's start: the title buffers in place that shaders wrote
+/// are let go, so that the next ask makes a copy.
+pub(crate) fn let_go_gpu_written() {
+    let todo = {
+        let mut w = GPU_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        if w.1.is_empty() {
+            return;
+        }
+        std::mem::take(&mut w.1)
+    };
+    for (start, len) in todo {
+        let n = in_place_let_go(start, len);
+        let all = WRITTEN_OUT.fetch_add(n, Ordering::Relaxed) + n;
+        if all.is_power_of_two() && n > 0 {
+            tracing::info!(all, "title buffers in place let go because shaders write them (VICTORY_INPLACE_WRITTEN_OUT)");
+        }
+    }
+}
+
 /// Whether a big title buffer in memory of `kind` is placed in place with
 /// `VICTORY_INPLACE=3` (`VICTORY_INPLACE_KINDS`, a list of `wc`, `shared`,
 /// `cpu`, `none`; `wc` unless given): as the title marks its memory, the
@@ -3912,6 +3964,14 @@ impl Shadow {
     /// frame).
     pub(crate) fn writing(&self, address: usize, len: usize) {
         if self.place.is_some() {
+            // A title buffer in place that shaders write: what they write is
+            // in title memory with no fault and no write watch, so the other
+            // copies of those pages never hear of it. Let go at the next
+            // submission, and its pages are not placed again
+            // ([`gpu_written_pages`]).
+            if !self.window && in_place_written_out() {
+                gpu_wrote_in_place(self.start, self.len);
+            }
             return;
         }
         let range = (address, address + len);
@@ -6016,6 +6076,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // ([`in_place_kind`]): all of them had the glass of Jason's house
         // drawn with a white aura.
         if (!big || crate::inplace::level() >= 3 && in_place_kind(kind_of(key.0)))
+            && !gpu_written_pages(key.0, len)
             && let Some(placed) = crate::inplace::place_for(key.0, len, false)
         {
             PLACED_KIND[usize::from(kind_of(key.0)).min(3)].fetch_add(1, Ordering::Relaxed);
