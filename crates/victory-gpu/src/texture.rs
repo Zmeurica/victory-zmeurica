@@ -772,7 +772,7 @@ fn once() -> bool {
 /// lanes of folded multiplications over 64 bytes at a time. (Not a
 /// cryptographic one, which took 0.27 ms a megabyte, four times the detiling
 /// it was to spare; nobody makes up textures to collide.)
-pub(crate) fn digest(bytes: &[u8]) -> Digest {
+fn digest_one(bytes: &[u8]) -> Digest {
     const K: [u64; 8] = [
         0xa076_1d64_78bd_642f,
         0xe703_7ed1_a0b4_28db,
@@ -816,6 +816,71 @@ pub(crate) fn digest(bytes: &[u8]) -> Digest {
     Digest(u128::from(low) << 64 | u128::from(high))
 }
 
+
+/// Textures this big or bigger are hashed and read on several threads at
+/// once ([`digest`], [`copy_wide`]): `VICTORY_TEXTURE_WIDE` (on; `0`: one
+/// thread each, as before).
+///
+/// Why: a submission's textures are refreshed several at a time, one
+/// texture a thread, and the submission waits for the last one: a single
+/// big texture hashed or read whole by one thread held the frame 2 to 4 ms,
+/// "a texture's refresh" at the head of the chain each frame's present came
+/// out of (6 to 13 ms a frame, timeline of 30 November with ray tracing).
+const WIDE_FROM: usize = 4 << 20;
+/// The piece each thread takes.
+const WIDE_PIECE: usize = 1 << 20;
+
+fn texture_wide() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_WIDE").is_none_or(|v| v != "0"))
+}
+
+/// A 128-bit digest of `bytes` ([`digest_one`]); of a big texture
+/// ([`WIDE_FROM`]) the digest of its 1 MiB pieces' digests, the pieces
+/// hashed on several threads. The same bytes give the same digest either way
+/// round, as the way is picked by their length alone.
+pub(crate) fn digest(bytes: &[u8]) -> Digest {
+    if bytes.len() < WIDE_FROM || !texture_wide() {
+        return digest_one(bytes);
+    }
+    let n = bytes.len().div_ceil(WIDE_PIECE);
+    let parts: std::sync::Arc<Vec<[std::sync::atomic::AtomicU64; 2]>> =
+        std::sync::Arc::new((0..n).map(|_| [const { std::sync::atomic::AtomicU64::new(0) }; 2]).collect());
+    let (at, len) = (bytes.as_ptr() as usize, bytes.len());
+    let out = parts.clone();
+    crate::shadow::wide_each(n, move |i| {
+        let from = i * WIDE_PIECE;
+        let to = (from + WIDE_PIECE).min(len);
+        // SAFETY: a piece of `bytes`, which the caller holds until this returns.
+        let piece = unsafe { std::slice::from_raw_parts((at + from) as *const u8, to - from) };
+        let Digest(d) = digest_one(piece);
+        out[i][0].store((d >> 64) as u64, std::sync::atomic::Ordering::Relaxed);
+        out[i][1].store(d as u64, std::sync::atomic::Ordering::Relaxed);
+    });
+    let mut all = Vec::with_capacity(n * 16 + 8);
+    for p in parts.iter() {
+        all.extend_from_slice(&p[0].load(std::sync::atomic::Ordering::Relaxed).to_le_bytes());
+        all.extend_from_slice(&p[1].load(std::sync::atomic::Ordering::Relaxed).to_le_bytes());
+    }
+    all.extend_from_slice(&(len as u64).to_le_bytes());
+    digest_one(&all)
+}
+
+/// `crate::host::copy_mapped` of `size` bytes from title memory, on several
+/// threads for a big texture ([`WIDE_FROM`]).
+fn copy_wide(dst: *mut u8, src: *const u8, size: usize) {
+    if size < WIDE_FROM || !texture_wide() {
+        crate::host::copy_mapped(dst, src, size, false);
+        return;
+    }
+    let n = size.div_ceil(WIDE_PIECE);
+    let (to, from) = (dst as usize, src as usize);
+    crate::shadow::wide_each(n, move |i| {
+        let at = i * WIDE_PIECE;
+        let len = WIDE_PIECE.min(size - at);
+        crate::host::copy_mapped((to + at) as *mut u8, (from + at) as *const u8, len, false);
+    });
+}
 /// See [`digest`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Digest(u128);
@@ -1638,7 +1703,7 @@ impl Staging {
             // Read through the copy, which stands unmapped pages: memory of
             // big pools is too slow to ask page by page.
             with_read(size, |read| {
-                crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                copy_wide(read.as_mut_ptr(), self.memory, size);
                 self.detile(read);
             });
             #[cfg(feature = "diagnostics")]
@@ -1758,7 +1823,7 @@ impl Staging {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
-                crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                copy_wide(read.as_mut_ptr(), self.memory, size);
                 let hash = digest(read);
                 if last.hash == Some(hash) {
                     return false;
