@@ -271,7 +271,14 @@ Profile of 30 November (diag build, `target\profiles\route.txt`, ~8,000-9,000 dr
   placed on them whole or in part). Run of 30 November 01:39 (release): **73.5 ms at 9,000 draws**
   against 89-92 (mean 69.7 ms at 7,884 draws against 86.7 at 7,859), median 69 / p95 90 against
   79 / 122; guard askings 187 -> 86 a frame, guard time 78 -> 29 ms; 3,100 windows (1.1 GB) in
-  place, 63 sections opened, none refused, no lost device. Pictures: ask the owner.
+  place, 63 sections opened, none refused, no lost device. Pictures: as before at first, then
+  stretched triangles across Jason's kitchen (a later run: windows placed in part for asks
+  without a length reach the cell's end over the section's bytes, wrong once the title maps a
+  page there). `VICTORY_INPLACE=2` placed no title buffers at all (same as 1).
+  With `VICTORY_INPLACE_UNSIZED` off (such asks stay copies): no triangles, 76.1 ms at 7,883
+  draws (median 70, p95 87; guards 93 askings, 30 ms). **On by default since then**
+  (`VICTORY_INPLACE_POOL=0` / `VICTORY_INPLACE=0`: as before; `VICTORY_INPLACE_UNSIZED=1`:
+  AMD-UM's way, with the triangles).
 
 This is the unified-memory cost: the layer keeps title memory in sync between RAM and VRAM.
 The large fix is to keep title memory on the card and copy back only pages the CPU touches.

@@ -757,7 +757,7 @@ fn section_chunk(n: usize) -> usize {
 /// side opens is locked into the PC's memory whole (measured there on an RX
 /// 9070 XT: 512 MiB in 34 ms).
 fn pool_in_place() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_INPLACE_POOL").is_some_and(|v| v == "1"));
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_INPLACE_POOL").map_or(!cfg!(test), |v| v != "0"));
     *ON && !on_wine()
 }
 

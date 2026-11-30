@@ -62,7 +62,7 @@ pub(crate) fn probe_level() -> u8 {
     *LEVEL.get_or_init(|| std::env::var("VICTORY_INPLACE_PROBE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
 
-/// `VICTORY_INPLACE`: 0 (unset) off. 1: a window of title memory outside
+/// `VICTORY_INPLACE`: 0 off. 1 (unset; tests: 0): a window of title memory outside
 /// buffers that lies in private memory committed whole is not copied: a
 /// part of the title's allocation is opened as a host heap and the window
 /// is a buffer placed over it ([`place_for`]). 2: title buffers too,
@@ -86,7 +86,7 @@ pub(crate) fn probe_level() -> u8 {
 /// call before such a call once it takes them over.
 pub(crate) fn level() -> u8 {
     static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *LEVEL.get_or_init(|| std::env::var("VICTORY_INPLACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+    *LEVEL.get_or_init(|| std::env::var("VICTORY_INPLACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(if cfg!(test) { 0 } else { 1 }))
 }
 
 /// The most title memory in place at once, in bytes
@@ -156,7 +156,7 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
 /// reported to hang with some 150 buffers in place.
 pub(crate) fn pool() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_INPLACE_POOL").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INPLACE_POOL").map_or(!cfg!(test), |v| v != "0"))
 }
 
 /// The heaps opened on sections, by the section's handle; `None`: the host
@@ -441,7 +441,7 @@ pub(crate) fn place_within(address: u64, end: u64, cell: u64, len: u64, unsized_
 
 /// Whether an ask without a length (a root view) is placed in part, its
 /// buffer reaching to the cell's end over the section's bytes
-/// (`VICTORY_INPLACE_UNSIZED=0`: such asks stay copies).
+/// (`VICTORY_INPLACE_UNSIZED=1`; off by default: such asks stay copies).
 ///
 /// Why the switch: with the page pool in place, stretched triangles across
 /// Jason's kitchen (run of 30 November 01:49). Behind the run nothing was
@@ -449,7 +449,7 @@ pub(crate) fn place_within(address: u64, end: u64, cell: u64, len: u64, unsized_
 /// what the buffer shows, which is the section's next bytes.
 fn unsized_parts() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_INPLACE_UNSIZED").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INPLACE_UNSIZED").is_some_and(|v| v == "1"))
 }
 
 /// Windows placed in part since the start, and their bytes.
