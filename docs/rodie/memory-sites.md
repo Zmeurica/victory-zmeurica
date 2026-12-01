@@ -295,3 +295,29 @@ mapping is at 0x186fff10000, above 1 TiB**, and xmem gives the title's GPU memor
 own addresses (no window there in the traces: it reads the 16 GB aliases), so the pool
 above 1 TiB may be fine; whether the title itself takes it there is tried with
 `VICTORY_RODIE_POOL_HIGH=1` (xmem places only the pool above 1 TiB).
+
+### The title takes its pool above 1 TiB (run of 1 December 15:50, `VICTORY_RODIE_POOL_HIGH=1`)
+
+The pool at 0x1eabb1d0000 (~2 TiB): the title used it for its page mappings, played five
+minutes and closed by itself, no crash, ray tracing on; the census the same as at
+0xa7e000000 (all 63,632 pages mapped, none twice, none mapped elsewhere by the CPU).
+Frame times as before (52.3 ms at 5,000-5,700 draws, 65.9 ms at 7,800-8,800): the switch
+changes only where the pool is. Every condition of the tile-pool port holds.
+
+## The tile-pool port, the plan
+
+1. **The pool is one D3D12 heap.** A custom heap of the pool's size in the PC's memory
+   (write-back, L0), one buffer over it mapped once: xmem gives that mapping to the title as
+   its pool (the allocation of 0xf8900000 bytes, flags 0x23). The title's
+   `XMemMapPhysicalPages` into the pool are kept in the books only: page `i` of the pool is
+   page `i` of the heap (the census: each pool page its own, nowhere else).
+2. **The 16 GB spaces are reserved buffers.** Each `CopyPageMappings` range becomes
+   `UpdateTileMappings` on the queue, pool page index for pool page index (kind 0 runs, kind
+   1 one page repeated, kind 2 unmapped as NULL tiles), ordered with the submissions as the
+   remaps are now (`land_before_remap`).
+3. **Addresses there are the reserved buffer's.** A title GPU address in a 16 GB space is
+   the reserved buffer's address plus its offset: no window, no copy, no write watch, no
+   page aliases (xmem's soft views of those pages never made).
+4. The few touches of other code there (1-3 a run) are served from the heap through the books.
+
+Behind `VICTORY_RODIE_TILEPOOL=1`, off, then a controlled A/B and the pictures.
