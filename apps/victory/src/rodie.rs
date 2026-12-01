@@ -65,6 +65,74 @@ fn peek(at: usize) -> String {
     }
 }
 
+/// The title's image, as installed (for callers' offsets).
+#[cfg(windows)]
+static TITLE_BASE: AtomicUsize = AtomicUsize::new(0);
+
+/// The first return address on this thread's stack inside the title's
+/// image, past this spy: who asked for the buffer (as an offset; 0 if none).
+#[cfg(windows)]
+#[inline(never)]
+fn caller() -> usize {
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+    let base = TITLE_BASE.load(Ordering::Relaxed);
+    let mut frames = [std::ptr::null_mut(); 8];
+    // SAFETY: room for the frames asked for.
+    let n = unsafe { RtlCaptureStackBackTrace(1, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) };
+    frames[..usize::from(n)]
+        .iter()
+        .map(|&f| (f as usize).wrapping_sub(base))
+        .find(|&o| o < 0x1000_0000)
+        .unwrap_or(0)
+}
+
+/// Per kind: calls, bytes, calls given contents, lowest and highest GPU
+/// address; and calls by (kind, caller). A line every [`TALLY_EVERY`] calls.
+#[cfg(windows)]
+type Tally = (std::collections::BTreeMap<u16, [u64; 5]>, std::collections::HashMap<(u16, usize), u64>);
+#[cfg(windows)]
+static TALLY: std::sync::Mutex<Option<Tally>> = std::sync::Mutex::new(None);
+#[cfg(windows)]
+const TALLY_EVERY: u64 = 50_000;
+
+#[cfg(windows)]
+fn tally(kind: u16, len: u64, gpu: u64, given: bool, caller: usize) {
+    let mut t = TALLY.lock().unwrap_or_else(|e| e.into_inner());
+    let (kinds, callers) = t.get_or_insert_with(Default::default);
+    let k = kinds.entry(kind).or_insert([0, 0, 0, u64::MAX, 0]);
+    k[0] += 1;
+    k[1] += len;
+    k[2] += u64::from(given);
+    k[3] = k[3].min(gpu);
+    k[4] = k[4].max(gpu + len);
+    *callers.entry((kind, caller)).or_insert(0) += 1;
+    let all: u64 = kinds.values().map(|k| k[0]).sum();
+    if all % TALLY_EVERY != 0 {
+        return;
+    }
+    let mut by: Vec<_> = kinds.iter().collect();
+    by.sort_by_key(|(_, k)| std::cmp::Reverse(k[1]));
+    let list = by
+        .iter()
+        .take(6)
+        .map(|(kind, k)| {
+            let mut top: Vec<_> = callers.iter().filter(|((c, _), _)| c == *kind).map(|((_, at), n)| (*at, *n)).collect();
+            top.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+            let top = top.iter().take(4).map(|(at, n)| format!("+{at:#x} {n}")).collect::<Vec<_>>().join(", ");
+            format!(
+                "kind {kind:#06x}: {} calls, {:.1} MB, {} given contents, GPU {:#x}-{:#x}, asked by {top}",
+                k[0],
+                k[1] as f64 / 1048576.0,
+                k[2],
+                k[3],
+                k[4]
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    tracing::info!("rodie spy: the title's buffer creation, {all} calls since the start: {list}");
+}
+
 /// The spy of the title's buffer creation: the original with up to eight
 /// arguments passed through (the four in registers and four on the stack).
 #[cfg(windows)]
@@ -85,6 +153,8 @@ extern "system" fn make_buffer_spy(a: usize, b: usize, c: usize, d: usize, e: us
     {
         let len = (o[1] & 0xffff_ffff) * ((o[1] >> 32) & 0xffff);
         let kind = (o[1] >> 48) as u16;
+        let given = words(b).is_some_and(|w| w[0] != 0 && w[1] != 0);
+        tally(kind, len, o[3], given, caller());
         victory_hle::rodie_title_buffer(o[3], len, kind);
         if o[7] != o[3] && o[7] != 0 {
             victory_hle::rodie_title_buffer(o[7], len, kind);
@@ -128,6 +198,7 @@ fn ports() -> Vec<TitleHook> {
 /// The image is mapped and bound, and no title thread runs yet.
 #[cfg(windows)]
 pub unsafe fn install(base: usize, known: bool) {
+    TITLE_BASE.store(base, Ordering::Relaxed);
     let ports = ports();
     if ports.is_empty() {
         return;

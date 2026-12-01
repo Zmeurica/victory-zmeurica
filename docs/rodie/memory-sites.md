@@ -153,3 +153,27 @@ the port does not have to replace their making, only learn of it. Next: the spy'
 joined with the trace's per-frame copies (`VICTORY_RODIE_TRACE=1`, by address), to name
 the kinds that are rewritten each frame, then the port gives those kinds memory the card
 reads in place, as port 1 does for its heap.
+
+### The copies by the kind the title gave the buffer (run of 1 December 14:47)
+
+`VICTORY_RODIE_SPY_BUFFERS=20 VICTORY_RODIE_TRACE=1`: every buffer the title's creation
+makes is told to the trace with its kind, and each copy counted to the kind it lies in. In
+the house (camera moved, a walk outside), per frame:
+
+| Kind | Copied per frame | Buffers made | Made in all |
+|---|---|---|---|
+| `0x0009` | 14-33 MB (46 at a streaming spike) | ~1,000 a second, all the time | 5.2 GB by 3 minutes |
+| `0x0088` | 9.5-11.5 MB | 476, at the start | 489 MB |
+| `0x0008` | 2.2-3.5 MB | ~240,000 | 1.1 GB |
+| `0x0108` | 1.8-2.2 MB | ~3,000 | 22 MB |
+| `0x0080` | 0.9-1.3 MB | 3 | 40 MB |
+| none of the creation's | 1-2.5 MB | | |
+
+`0x0009` is the "windows": the copies of the 16 GB tile pool (0x500000000) that no buffer
+of the layer's covers (20.9 MB in the same lines) are this kind's buffers. The title makes
+them all the time, short-lived, in the pool's pages, through the same function: so the
+creation function is where a port learns of them as they are made. `0x0088` is the two
+big sites of the earlier ranking (+0x131a2ab, +0x6ebb35): long-lived, rewritten every frame.
+
+Next: who asks for `0x0009` buffers and whether they come with contents (the spy now keeps
+per kind its callers, contents given and address range: a line every 50,000 calls).
