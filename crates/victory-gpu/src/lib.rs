@@ -194,3 +194,9 @@ pub use watch::{
 pub fn rodie_region(start: u64, len: u64, kind: u8) {
     rodie::region(start, len, kind);
 }
+
+/// Rodie's trace: the title's own buffer creation (`+0x6dc20`, seen by the
+/// spy hook) made a buffer of `kind` over title memory `[start, start + len)`.
+pub fn rodie_title_buffer(start: u64, len: u64, kind: u16) {
+    rodie::title_buffer(start, len, kind);
+}

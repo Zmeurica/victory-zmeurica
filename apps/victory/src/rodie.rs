@@ -41,23 +41,28 @@ fn spy_buffers() -> u64 {
 #[cfg(windows)]
 static SPIED: AtomicU64 = AtomicU64::new(0);
 
-/// 64 bytes at `at` as hex, if this process can read them.
+/// The eight words at `at`, if this process can read them all.
 #[cfg(windows)]
-fn peek(at: usize) -> String {
+fn words(at: usize) -> Option<[u64; 8]> {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     if at < 0x10000 {
-        return String::new();
+        return None;
     }
-    let mut bytes = [0u8; 64];
+    let mut words = [0u64; 8];
     let mut read = 0usize;
     // SAFETY: reads through the kernel, which fails instead of faulting.
-    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), at as *const _, bytes.as_mut_ptr().cast(), bytes.len(), &mut read) };
-    if ok == 0 || read == 0 {
-        return String::new();
+    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), at as *const _, words.as_mut_ptr().cast(), 64, &mut read) };
+    (ok != 0 && read == 64).then_some(words)
+}
+
+/// 64 bytes at `at` as hex, if this process can read them.
+#[cfg(windows)]
+fn peek(at: usize) -> String {
+    match words(at) {
+        Some(w) => format!(" [{}]", w.map(|x| format!("{x:016x}")).join(" ")),
+        None => String::new(),
     }
-    let words: Vec<String> = bytes[..read].chunks(8).map(|c| format!("{:016x}", u64::from_le_bytes(c.try_into().unwrap_or([0; 8])))).collect();
-    format!(" [{}]", words.join(" "))
 }
 
 /// The spy of the title's buffer creation: the original with up to eight
@@ -72,6 +77,19 @@ extern "system" fn make_buffer_spy(a: usize, b: usize, c: usize, d: usize, e: us
     let n = SPIED.fetch_add(1, Ordering::Relaxed);
     let before = if n < spy_buffers() { [a, b, c, d].map(peek) } else { Default::default() };
     let r = original(a, b, c, d, e, f, g, h);
+    // Every buffer made (made: `al` = 1) is told to the trace by its kind:
+    // the object holds `count: u32, stride: u16, kind: u16` at +0x08, its
+    // GPU address at +0x18 and its CPU address at +0x38.
+    if r & 0xff == 1
+        && let Some(o) = words(a)
+    {
+        let len = (o[1] & 0xffff_ffff) * ((o[1] >> 32) & 0xffff);
+        let kind = (o[1] >> 48) as u16;
+        victory_hle::rodie_title_buffer(o[3], len, kind);
+        if o[7] != o[3] && o[7] != 0 {
+            victory_hle::rodie_title_buffer(o[7], len, kind);
+        }
+    }
     if n < spy_buffers() {
         let after = [a, b, c, d].map(peek);
         tracing::info!(

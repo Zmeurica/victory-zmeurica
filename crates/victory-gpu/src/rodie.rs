@@ -158,6 +158,7 @@ pub(crate) fn copied(at: u64, bytes: u64) {
     if !on() || bytes == 0 {
         return;
     }
+    count_kind(at, bytes);
     let site = {
         let buffers = BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
         buffers.range(..=at).next_back().filter(|(_, (end, _))| at < *end).map(|(_, (_, site))| *site)
@@ -185,6 +186,82 @@ pub(crate) fn copied(at: u64, bytes: u64) {
     }
 }
 
+
+
+/// Buffers by the title's own buffer creation (`+0x6dc20`, rodie's spy
+/// hook): by the start of their memory, the end and the kind the title gave
+/// them (`docs/rodie/memory-sites.md`).
+static TITLE_BUFFERS: Mutex<BTreeMap<u64, (u64, u16)>> = Mutex::new(BTreeMap::new());
+
+/// Per kind: refreshes and bytes copied since the last line; buffers made
+/// and their bytes since the start.
+static BY_KIND: Mutex<Option<BTreeMap<u16, [u64; 4]>>> = Mutex::new(None);
+
+/// Bytes copied since the last line that lie in no buffer the title's
+/// creation made.
+static NO_KIND: AtomicU64 = AtomicU64::new(0);
+
+/// The title's buffer creation made a buffer of `kind` over `[start, start + len)`.
+pub(crate) fn title_buffer(start: u64, len: u64, kind: u16) {
+    if !on() || len == 0 {
+        return;
+    }
+    TITLE_BUFFERS.lock().unwrap_or_else(|e| e.into_inner()).insert(start, (start + len, kind));
+    let mut by = BY_KIND.lock().unwrap_or_else(|e| e.into_inner());
+    let e = by.get_or_insert_with(BTreeMap::new).entry(kind).or_insert([0; 4]);
+    e[2] += 1;
+    e[3] += len;
+}
+
+/// Counts a copy to the kind of the title's buffer it lies in.
+fn count_kind(at: u64, bytes: u64) {
+    let kind = {
+        let b = TITLE_BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
+        b.range(..=at).next_back().filter(|(_, (end, _))| at < *end).map(|(_, (_, k))| *k)
+    };
+    match kind {
+        Some(k) => {
+            let mut by = BY_KIND.lock().unwrap_or_else(|e| e.into_inner());
+            let e = by.get_or_insert_with(BTreeMap::new).entry(k).or_insert([0; 4]);
+            e[0] += 1;
+            e[1] += bytes;
+        }
+        None => {
+            NO_KIND.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+}
+
+fn kind_line(frames: f64) -> String {
+    let mut kinds: Vec<(u16, [u64; 4])> = {
+        let mut by = BY_KIND.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = by.as_mut() else { return String::new() };
+        let out = map.iter().map(|(k, v)| (*k, *v)).collect();
+        for v in map.values_mut() {
+            (v[0], v[1]) = (0, 0);
+        }
+        out
+    };
+    kinds.sort_by_key(|(_, v)| std::cmp::Reverse(v[1]));
+    let none = NO_KIND.swap(0, Ordering::Relaxed);
+    let list = kinds
+        .iter()
+        .map(|(k, v)| {
+            format!(
+                "kind {k:#06x} {:.2} MB in {:.0} refreshes ({} buffers, {:.1} MB made)",
+                v[1] as f64 / frames / 1048576.0,
+                v[0] as f64 / frames,
+                v[2],
+                v[3] as f64 / 1048576.0
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    format!(
+        "title memory copied to the card per frame by the kind the title's buffer creation gave it: {:.2} MB in no buffer it made; {list}",
+        none as f64 / frames / 1048576.0
+    )
+}
 
 /// Page-mapping copies (`CopyPageMappings`) since the last line: batches,
 /// ranges of pool pages (kind 0), their pages, ranges by length (1, 2-3,
@@ -414,6 +491,10 @@ pub(crate) fn line(frames: f64) {
         unknown[1] as f64 / frames / 1048576.0,
         unknown[0] as f64 / frames
     );
+    let kinds = kind_line(frames);
+    if !kinds.is_empty() {
+        tracing::info!("rodie: {kinds}");
+    }
     tracing::info!("rodie: {}", page_line(frames));
     tracing::info!("rodie: {}", age_line(frames));
     tracing::info!("rodie: guard write faults per frame by the title's writing instruction (64 KiB blocks first written in a frame): {}", writer_line(frames));
