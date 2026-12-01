@@ -534,6 +534,62 @@ struct Physical {
     holes: HashMap<usize, usize>,
 }
 
+/// Rodie's census of the title's page pool (`victory_gpu::queue::title_page_pool`):
+/// can its physical pages be the pages of one D3D12 heap, page `i` of the
+/// heap shown at the pool's page `i`? That needs each pool page to show its
+/// own physical page, none of them also shown at another address the title
+/// mapped (the 16 GB spaces' aliases are the GPU's, not the CPU's).
+/// Only with `VICTORY_RODIE_CENSUS=1` (it holds the books' lock a moment).
+fn pool_census() -> Option<String> {
+    if std::env::var_os("VICTORY_RODIE_CENSUS").is_none_or(|v| v != "1") {
+        return None;
+    }
+    let (pool, bytes) = victory_gpu::queue::title_page_pool()?;
+    let (pool, end) = (pool as usize, (pool + bytes) as usize);
+    // The GPU's alias spaces: 0x100000000 and 0x500000000, 16 GB each.
+    let alias = |at: usize| (0x1_0000_0000..0x9_0000_0000).contains(&at);
+    let physical = physical();
+    let mut in_pool: HashMap<(usize, usize), usize> = HashMap::new();
+    let (mut mapped, mut twice_in_pool, mut in_order, mut sections) = (0usize, 0usize, 0usize, std::collections::HashSet::new());
+    let mut last: Option<(usize, usize)> = None;
+    for (&base, (len, slice)) in physical.views.range(pool..end) {
+        let section = Arc::as_ptr(&slice.section) as usize;
+        sections.insert(section);
+        for k in 0..len / PAGE {
+            let key = (section, slice.index + k);
+            mapped += 1;
+            if in_pool.insert(key, base + k * PAGE).is_some() {
+                twice_in_pool += 1;
+            }
+            if last.is_some_and(|(s, i)| s == section && i + 1 == key.1) {
+                in_order += 1;
+            }
+            last = Some(key);
+        }
+    }
+    let (mut elsewhere, mut elsewhere_alias) = (0usize, 0usize);
+    for (&base, (len, slice)) in physical.views.iter() {
+        if (pool..end).contains(&base) {
+            continue;
+        }
+        let section = Arc::as_ptr(&slice.section) as usize;
+        for k in 0..len / PAGE {
+            if in_pool.contains_key(&(section, slice.index + k)) {
+                if alias(base + k * PAGE) {
+                    elsewhere_alias += 1;
+                } else {
+                    elsewhere += 1;
+                }
+            }
+        }
+    }
+    Some(format!(
+        "rodie: the page pool {pool:#x}+{bytes:#x} ({} pages): {mapped} mapped, from {} sections, {in_order} following the page before in their section, {twice_in_pool} physical pages shown twice in it; its physical pages also mapped by the CPU at other addresses: {elsewhere} (and {elsewhere_alias} in the GPU's 16 GB spaces)",
+        bytes / PAGE as u64,
+        sections.len()
+    ))
+}
+
 impl Physical {
     /// What the page at `at` shows.
     fn slice_at(&self, at: usize) -> Option<Slice> {
@@ -2404,9 +2460,14 @@ fn soft_views() -> u8 {
             use_soft_views();
             let said = std::thread::Builder::new().name("victory-soft-views".into()).spawn(|| {
                 let mut before = ([0; SOFT_FIELDS], [0; 2]);
-                loop {
+                for n in 1u64.. {
                     std::thread::sleep(std::time::Duration::from_secs(10));
                     if let Some(line) = soft_line(&mut before, 10) {
+                        tracing::info!("{line}");
+                    }
+                    if n % 6 == 3
+                        && let Some(line) = pool_census()
+                    {
                         tracing::info!("{line}");
                     }
                 }

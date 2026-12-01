@@ -1256,6 +1256,15 @@ fn remap_sync() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_REMAP_SYNC").is_some_and(|v| v == "1"))
 }
 
+/// The first page pool the title gave `CopyPageMappings`: its address and bytes.
+static PAGE_POOL: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+
+/// Rodie: the title's page pool for `CopyPageMappings` (its address and
+/// bytes), once it used one.
+pub fn title_page_pool() -> Option<(u64, u64)> {
+    PAGE_POOL.get().copied()
+}
+
 /// `CopyPageMappingsBatchX(count, batches, pool, pool pages, flags)`: maps
 /// pages of a pool (memory the title mapped physical pages into) at the
 /// batches' addresses. The title streams textures into pool pages
@@ -1289,6 +1298,7 @@ extern "system" fn copy_page_mappings(
         let mut pools = POOLS.lock().unwrap_or_else(|e| e.into_inner());
         if !pools.contains(&(pool, pool_pages)) {
             pools.push((pool, pool_pages));
+            let _ = PAGE_POOL.set((pool, u64::from(pool_pages) * PAGE));
             tracing::info!(
                 pool = format_args!("{pool:#x}"),
                 pool_pages,
