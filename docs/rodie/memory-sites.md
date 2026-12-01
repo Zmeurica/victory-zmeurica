@@ -492,3 +492,13 @@ So under vkd3d-proton the tile-pool port can be what it was first: the pool stay
 sections, heaps opened on views of them, the 16 GB spaces reserved buffers tile-mapped onto
 them, every CPU view of the title's left as it is. Next: the title on it (`target/vkd3d`:
 victory.exe with the three DLLs beside it).
+
+### The title on vkd3d-proton, first run (1 December 23:32)
+
+`target/vkd3d/victory.exe play …` (the three DLLs beside it): the layer runs on vkd3d-proton.
+The title reached its menu and its loading screen (DXVK's `dxgi.dll` presenting). Then, in the
+safehouse's prestream (`SFH_HRT_IG5_REPLACE_STEPS`), 34 s with no frame, and the title's own
+watchdog ended it: the submitting thread was in AMD's Vulkan driver (`amdvlk64.dll`) the whole
+time, making pipelines, whose cache vkd3d-proton had empty on a first run. `victory warm`, run
+from `target/vkd3d`, makes the 93,677 pipelines the title ever made into vkd3d-proton's and
+the driver's caches before the next run.
