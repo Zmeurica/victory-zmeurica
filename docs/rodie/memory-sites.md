@@ -177,3 +177,19 @@ big sites of the earlier ranking (+0x131a2ab, +0x6ebb35): long-lived, rewritten 
 
 Next: who asks for `0x0009` buffers and whether they come with contents (the spy now keeps
 per kind its callers, contents given and address range: a line every 50,000 calls).
+
+### Who asks for them (run of 1 December 14:52, the spy's tallies after 400,000 calls)
+
+| Kind | Calls | Made | Given contents | Asked by |
+|---|---|---|---|---|
+| `0x0009` | 159,809 | 5.2 GB | 23 | +0x4ec5496 (159,758), +0xb694cf (51) |
+| `0x0008` | 213,697 | 1.2 GB | 5,921 | +0x4ec5496 (161,999), +0xad0b5c (51,698) |
+| `0x0088` | 498 | 483 MB | 104 | +0x6ebb35 (373), +0x131a2ab (125) |
+| `0x0108` | 4,049 | 22 MB | 4,031 | +0xad0b5c |
+
++0x4ec5496 lies in +0x4ec5430 (185 bytes: `push rsi; push rdi; sub rsp, 0x48; mov rsi, rcx;
+call …; lea rax, [rip+…]; mov [rsi], rax; …` — an object's constructor: it sets the class
+table, then makes the buffer). Nearly all `0x0009` buffers are made empty (23 of 160,000
+given contents): the title writes them after making them, in the tile pool, and the layer
+then finds the writes and copies them. That is the port: a `0x0009` buffer made by the
+creation function gets memory the card reads where it is, so its writes need no copy.
