@@ -400,3 +400,17 @@ the mapping lands.
 - The "POOL: the card reads a pooled texture's first level past the end of its piece" errors
   come from a diagnostics-only check; the runs without the port were release builds, so
   they are not yet known to be the port's.
+
+### The device removal, named (run of 1 December 16:47, with the D3D12 debug layer)
+
+Graphics Tools was not installed after all (`Get-WindowsCapability`: `NotPresent`); with it
+installed (`Add-WindowsCapability`), `d3d12SDKLayers.dll` 10.0.26100.9818 matches Windows'
+runtime and `VICTORY_D3D12_DEBUG=1` works. What it said, 9 ms after the first ask reached a
+16 GB space's reserved buffer: `CreateShaderResourceView` of a raw view, FirstElement
+127,139,840, NumElements 4,167,827,456: (127,139,840 + 4,167,827,456) × 4 bytes = 16 GB, a view
+with no length of its own reaching to the end of the one shadow of the whole space; refused,
+and the device removed for it. So the space's shadows are now 64 MiB parts of the reserved
+buffer (asks over several parts get one shadow of all of them, 1 GiB at most).
+
+Also said, earlier, and not what removed the device: two transition barriers whose "before"
+state (COPY_SOURCE) was not the resource's (RENDER_TARGET); to be checked without the port.

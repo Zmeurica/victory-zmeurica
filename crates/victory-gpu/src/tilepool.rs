@@ -151,19 +151,36 @@ fn space(base: u64) -> Option<(ID3D12Resource, u64)> {
     Some((buffer, gpu))
 }
 
-/// Title memory `[start, start + len)` in a space: the whole space's
-/// reserved buffer, as title memory in place (`crate::shadow`). `None` if
-/// not in one space.
+/// The part of a space one shadow shows: a view with no length reaches to
+/// its shadow's end, and a view of the whole 16 GB was refused and removed
+/// the device (`CreateShaderResourceView`, a raw view of 4,167,827,456
+/// elements; run of 1 December 16:47 with the debug layer).
+const CHUNK: u64 = 64 << 20;
+
+/// The most bytes one shadow shows (asks longer than that stay copies).
+const MOST: u64 = 1 << 30;
+
+/// Title memory `[start, start + len)` in a space: the 64 MiB parts of the
+/// space's reserved buffer that hold it, as title memory in place
+/// (`crate::shadow`): the buffer, and the title start and bytes the shadow
+/// shows. `None` if not in one space or too long.
 pub(crate) fn placed(start: u64, len: u64) -> Option<(crate::inplace::Placed, u64, u64)> {
     let base = space_of(start)?;
-    if space_of(start + len.max(1) - 1) != Some(base) {
+    let end = start + len.max(1);
+    if space_of(end - 1) != Some(base) {
+        return None;
+    }
+    let first = base + (start - base) / CHUNK * CHUNK;
+    let last = (base + (end - base).div_ceil(CHUNK) * CHUNK).min(base + SPACE);
+    if last - first > MOST {
         return None;
     }
     let (buffer, gpu) = space(base)?;
     let heap = POOL.get()?.heap.clone();
     STATS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    crate::inplace::counted(true, SPACE);
-    Some((crate::inplace::Placed { buffer, heap, gpu, bias: 0 }, base, SPACE))
+    crate::inplace::counted(true, last - first);
+    let bias = first - base;
+    Some((crate::inplace::Placed { buffer, heap, gpu: gpu + bias, bias }, first, last - first))
 }
 
 /// The title's `CopyPageMappings` ranges at `destination`, as (kind, first
