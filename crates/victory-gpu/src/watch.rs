@@ -2837,7 +2837,7 @@ fn is_view(start: usize, end: usize) -> bool {
         if n == 0 {
             return false;
         }
-        if info.Type == MEM_MAPPED {
+        if info.Type == MEM_MAPPED || crate::tilepool::in_pool(at) {
             return true;
         }
         // Committed memory that is no view (the title's heaps, ours), or
@@ -3584,7 +3584,7 @@ fn readable_view(at: usize) -> bool {
     let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
     n != 0
         && info.State == MEM_COMMIT
-        && info.Type == MEM_MAPPED
+        && (info.Type == MEM_MAPPED || crate::tilepool::in_pool(at))
         && matches!(info.Protect, PAGE_READONLY | PAGE_READWRITE)
 }
 

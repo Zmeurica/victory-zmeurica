@@ -365,3 +365,17 @@ the mapping lands.
   seeing the title's writes can work there; write watch cannot, it is not watched memory).
 - To name the invalid call: the D3D12 debug layer, which this system lacks (the Windows
   optional feature "Graphics Tools").
+
+### Second run (1 December 16:17)
+
+- The GPU side's reads of the 16 GB spaces all went through the books, from the heap (70 GB
+  over the run, 14 MB asked of the books that they did not hold); one real fault into a
+  host view, as in runs without the port. (The "faults made into host views" count of that
+  build counts `materialize_for` calls in the spaces, most of which make nothing.)
+- Why the movie was green: the guards watch views only (`watch::is_view`, `readable_view`:
+  `MEM_MAPPED`), and the pool is now a heap's mapping, private memory: the title's writes to
+  it were never seen, the movie's planes never uploaded again after the first. The pool's
+  range now counts as a view for the guards (`tilepool::in_pool`); its pages take page
+  protection (tested on the card).
+- Device removed again (an invalid call), this time while textures picked by index were made
+  ready. The D3D12 debug layer was still not on the system (`d3d12SDKLayers.dll` missing).

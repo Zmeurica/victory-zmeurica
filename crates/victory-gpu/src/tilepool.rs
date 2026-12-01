@@ -104,6 +104,13 @@ pub fn make_pool(bytes: u64) -> Option<usize> {
     }
 }
 
+/// Whether `at` is in the pool's heap mapping (the title's pool): private
+/// memory, not a view, which the guards watch as they watch views (its pages
+/// take page protection; `crate::watch::is_view`).
+pub(crate) fn in_pool(at: usize) -> bool {
+    POOL.get().is_some_and(|p| (p.at..p.at + p.bytes).contains(&(at as u64)))
+}
+
 /// Whether the tile pool is made and `pool` is it.
 pub(crate) fn is_pool(pool: u64) -> bool {
     POOL.get().is_some_and(|p| p.at == pool)
