@@ -92,12 +92,13 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let slow_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(dir.join("slow-pipelines.txt"))?);
     let bad_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&bad_file)?);
     std::thread::scope(|s| {
-        for _ in 0..jobs.min(chunks.len()) {
-            s.spawn(|| {
+        for worker in 0..jobs.min(chunks.len()) {
+            let (chunks, next, state, done_out, slow_out, bad_out, keys, all, fingerprint) = (&chunks, &next, &state, &done_out, &slow_out, &bad_out, &keys, &all, &fingerprint);
+            s.spawn(move || {
                 while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let mut rest = chunk;
                     while !rest.is_empty() {
-                        let (made, ended) = child(rest, |n, ms, there| {
+                        let (made, ended) = child(rest, worker, |n, ms, there| {
                             if ms >= SLOW_MS {
                                 let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
                             }
@@ -147,6 +148,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         times.last().copied().unwrap_or(0.0),
         times.iter().sum::<f64>() / 1e3
     );
+    merge_vkd3d_caches()?;
     Ok(())
 }
 
@@ -204,17 +206,89 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
     Ok(())
 }
 
+/// `VICTORY_WARM_VKD3D=1`: where worker `worker`'s vkd3d-proton cache is
+/// (`vkd3d-warm\w<n>` beside this program). vkd3d-proton writes its cache
+/// from one process at a time (the others are refused the file and their
+/// pipelines are lost: the warm of 2 December left it at 0.4 MB and the run
+/// made everything again), so each worker writes its own, and
+/// [`merge_vkd3d_caches`] puts them into the one beside the program.
+fn vkd3d_worker_cache(exe: &std::path::Path, worker: usize) -> Option<std::path::PathBuf> {
+    if std::env::var_os("VICTORY_WARM_VKD3D").is_none_or(|v| v != "1") {
+        return None;
+    }
+    let at = exe.parent()?.join("vkd3d-warm").join(format!("w{worker}"));
+    std::fs::create_dir_all(&at).ok()?;
+    Some(at)
+}
+
+/// `VICTORY_WARM_VKD3D=1`: the workers' vkd3d-proton caches put into the one
+/// a run reads (`vkd3d-proton.cache` in the folder it starts in, this
+/// program's). vkd3d-proton merges a `<cache>.write` into its cache when a
+/// device is made: each worker's cache (and what it was still writing) is
+/// given it as that file in turn, and a process of ours makes one pipeline,
+/// until the file is taken.
+fn merge_vkd3d_caches() -> Result<()> {
+    let exe = std::env::current_exe()?;
+    let Some(here) = exe.parent() else { return Ok(()) };
+    let Some(first) = vkd3d_worker_cache(&exe, 0) else { return Ok(()) };
+    let Some(root) = first.parent() else { return Ok(()) };
+    let target = here.join("vkd3d-proton.cache.write");
+    let mut parts: Vec<std::path::PathBuf> = Vec::new();
+    for worker in std::fs::read_dir(root)?.flatten() {
+        for file in std::fs::read_dir(worker.path())?.flatten() {
+            let name = file.file_name().to_string_lossy().to_lowercase();
+            if name.ends_with(".cache") || name.ends_with(".cache.write") {
+                parts.push(file.path());
+            }
+        }
+    }
+    println!("vkd3d-proton: {} caches of the workers to merge into {}", parts.len(), here.join("vkd3d-proton.cache").display());
+    for part in parts {
+        let bytes = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+        if bytes == 0 {
+            continue;
+        }
+        if target.exists() {
+            std::fs::remove_file(&target)?;
+        }
+        std::fs::copy(&part, &target)?;
+        // A device made in this folder merges the file into the cache.
+        for _ in 0..5 {
+            let _ = Command::new(&exe)
+                .args(["warm", "--these", "0"])
+                .current_dir(here)
+                .env_remove("VKD3D_SHADER_CACHE_PATH")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            if !target.exists() {
+                break;
+            }
+        }
+        let size = std::fs::metadata(here.join("vkd3d-proton.cache")).map(|m| m.len() >> 20).unwrap_or(0);
+        println!("  {} ({} MB) merged: the cache is {size} MB", part.display(), bytes >> 20);
+    }
+    Ok(())
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Has a process make `these`; how many it made, and how it ended if not well.
-fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Option<String>) {
+fn child(these: &[usize], worker: usize, mut each: impl FnMut(usize, f64, bool)) -> (usize, Option<String>) {
     let list: Vec<String> = these.iter().map(usize::to_string).collect();
     let spawned = std::env::current_exe().and_then(|exe| {
         use std::os::windows::process::CommandExt;
         const IDLE_PRIORITY_CLASS: u32 = 0x40;
-        Command::new(exe)
+        let mut command = Command::new(&exe);
+        // `VICTORY_WARM_VKD3D=1`: each worker its own vkd3d-proton cache
+        // ([`merge_vkd3d_caches`]), one file being written by one process.
+        if let Some(at) = vkd3d_worker_cache(&exe, worker) {
+            command.env("VKD3D_SHADER_CACHE_PATH", at);
+        }
+        command
             .args(["warm", "--these", &list.join(",")])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
