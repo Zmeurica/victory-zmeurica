@@ -393,6 +393,59 @@ pub(crate) fn note(raw: usize, what: impl FnOnce() -> String) {
     });
 }
 
+/// What the card's memory of ours is, by kind (the book's live entries, their
+/// names with numbers left out), every 30 s on the frame-rate line: where the
+/// card's memory goes when it fills (run of 1 December 17:07: 15.1 GB in use,
+/// 7.7 GB of it texture copies, the rest not told anywhere). Textures placed
+/// in blocks are counted with the blocks' kind too: their own line says so.
+pub(crate) fn census_line() {
+    if !on() {
+        return;
+    }
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let last = LAST.load(Ordering::Relaxed);
+    if now < last + 30_000 || LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let kind = |what: &str| -> String {
+        let mut k = String::new();
+        let mut digits = false;
+        for c in what.chars() {
+            if c.is_ascii_hexdigit() && (digits || c.is_ascii_digit()) || c == 'x' && digits {
+                if !digits {
+                    k.push('#');
+                }
+                digits = true;
+                continue;
+            }
+            digits = false;
+            k.push(c);
+        }
+        k.chars().take(60).collect()
+    };
+    let mut by: HashMap<String, (u64, u64)> = HashMap::new();
+    let total = with(|b| {
+        let mut total = 0u64;
+        for e in b.live.values() {
+            let s = by.entry(kind(&e.what)).or_default();
+            s.0 += 1;
+            s.1 += e.size;
+            total += e.size;
+        }
+        total
+    });
+    let mut list: Vec<_> = by.into_iter().collect();
+    list.sort_by_key(|(_, (_, bytes))| std::cmp::Reverse(*bytes));
+    let top = list
+        .iter()
+        .take(14)
+        .map(|(k, (n, bytes))| format!("{} MB in {n} \"{k}\"", bytes >> 20))
+        .collect::<Vec<_>>()
+        .join("; ");
+    tracing::info!("the card's memory of ours by kind (the book, {} MB in all, blocks' textures counted twice): {top}", total >> 20);
+}
+
 /// A name for something made before.
 pub(crate) fn named(object: &ID3D12Object, what: impl FnOnce() -> String) {
     let raw = object.as_raw() as usize;

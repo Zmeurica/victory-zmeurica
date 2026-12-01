@@ -510,6 +510,23 @@ fn ram_idle_for(avail_phys: Option<u64>, keep: bool) -> u64 {
 fn held_budget(budget: u64) -> u64 {
     static HIGH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static SINCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    // `VICTORY_BUDGET_LOW=1`: the lowest answer of the last ten seconds
+    // instead (run of 1 December 17:07: the answers went between 15,419 and
+    // ~14,300 MB every second, the line was taken from the high one, the card
+    // filled to 15,100 MB, over the low answer, and the frames took a second
+    // as the system paged the card's memory).
+    static LOW_ON: OnceLock<bool> = OnceLock::new();
+    if *LOW_ON.get_or_init(|| std::env::var_os("VICTORY_BUDGET_LOW").is_some_and(|v| v == "1")) {
+        static LOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+        static LOW_SINCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let now = coarse_ms();
+        if budget <= LOW.load(Ordering::Relaxed) || now.saturating_sub(LOW_SINCE.load(Ordering::Relaxed)) > 10_000 {
+            LOW.store(budget, Ordering::Relaxed);
+            LOW_SINCE.store(now, Ordering::Relaxed);
+            return budget;
+        }
+        return LOW.load(Ordering::Relaxed);
+    }
     let hold = budget_hold_ms();
     if hold == 0 {
         return budget;
@@ -5156,6 +5173,7 @@ fn late_line(frames: f64) {
     crate::rodie::line(frames);
     crate::rodie::lengths_line();
     crate::tilepool::line();
+    crate::book::census_line();
     crate::host::rec::line(frames);
     crate::picked::log(frames);
     #[cfg(feature = "diagnostics")]
