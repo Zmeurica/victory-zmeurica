@@ -1283,6 +1283,20 @@ extern "system" fn copy_page_mappings(
         return E_INVALIDARG;
     }
     let _called = crate::timeline::span("the title's CopyPageMappings");
+    // Rodie: which memory the title's pool is (once per pool).
+    {
+        static POOLS: std::sync::Mutex<Vec<(u64, u32)>> = std::sync::Mutex::new(Vec::new());
+        let mut pools = POOLS.lock().unwrap_or_else(|e| e.into_inner());
+        if !pools.contains(&(pool, pool_pages)) {
+            pools.push((pool, pool_pages));
+            tracing::info!(
+                pool = format_args!("{pool:#x}"),
+                pool_pages,
+                bytes = format_args!("{:#x}", u64::from(pool_pages) * PAGE),
+                "rodie: the title's page pool for CopyPageMappings"
+            );
+        }
+    }
     // With the switch: what the title sent before runs first (see above).
     #[cfg(windows)]
     if remap_sync() {

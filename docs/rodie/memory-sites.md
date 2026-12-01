@@ -256,3 +256,22 @@ What that needs, to be checked before building it:
 2. that the title's CPU never touches the 16 GB space itself (a D3D12 heap cannot be mapped a
    second time at other addresses): the guard faults found no writes there; reads are not
    known yet.
+
+### The two conditions, checked (1 December)
+
+2. **The title's CPU never touches the 16 GB space: holds.** xmem keeps the space's
+   page aliases in its books alone (`VICTORY_SOFT_VIEWS`) and makes a real view only when
+   something touches one. Over three runs (14:52, 15:09, 15:19; 23-55 lines of 10 s each):
+   0 touches by the title's code; 1-3 a run by other code, all at 0x55b9f0000 from code
+   at 0x7ffbff1bdafb (not the title image: to be named; a port would serve those few
+   touches another way). All the reading there is ours: ~650 MB a second "of the GPU side
+   served from the pages", the copies themselves.
+1. **The pool's CPU address: not settled.** Allocations with no address of the title's
+   are placed by xmem (`VirtualAlloc2` within the range the title's flags allow, 40 bits
+   for its GPU heaps), so the title does take what it is given; a D3D12 heap's mapping
+   would also have to be under 1 TiB. But which memory the pool is was never logged: the
+   regions it could be are the placeholders of physical pages (3,977 MB at 0xa7e000000,
+   1,795 MB at 0xb8a420000) or the committed 1,277 MB at 0x948a00000. If it is physical
+   pages, each page must be mapped by the title at one CPU address only, in order (a
+   D3D12 heap page has one). `CopyPageMappings` now logs its pool once per pool; one short
+   run says which it is.
