@@ -2229,4 +2229,70 @@ pub(crate) mod tests {
             }
         }
     }
+
+    /// The title's page pool as one heap: 3,977 MB (0xf8900000, the pool's
+    /// size in build b99f876b…), in the PC's memory where the CPU reaches it,
+    /// one buffer over all of it mapped once (the title must see the pool as
+    /// one stretch), its CPU address under 1 TiB (the title's GPU memory is
+    /// asked for there), and tile mappings from its last pages.
+    #[test]
+    fn card_one_heap_the_size_of_the_title_page_pool() {
+        if std::env::var_os("VICTORY_TEST_CARD").is_none_or(|v| v != "1") {
+            return;
+        }
+        const K: u64 = 64 << 10;
+        const POOL: u64 = 0xf890_0000;
+        let device = card().expect("a hardware D3D12 device");
+        // SAFETY: objects made here.
+        unsafe {
+            let props = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            };
+            let desc = D3D12_HEAP_DESC { SizeInBytes: POOL, Properties: props, Alignment: 0, Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS };
+            let mut heap: Option<ID3D12Heap> = None;
+            let t = std::time::Instant::now();
+            device.CreateHeap(&desc, &mut heap).unwrap_or_else(|e| panic!("no heap of {POOL:#x} bytes: {e}"));
+            let heap = heap.unwrap();
+            eprintln!("pool heap: {POOL:#x} bytes made in {:?}", t.elapsed());
+            let mut whole: Option<ID3D12Resource> = None;
+            device
+                .CreatePlacedResource(&heap, 0, &buffer_desc(POOL, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COMMON, None, &mut whole)
+                .unwrap_or_else(|e| panic!("no buffer over the whole pool heap: {e}"));
+            let whole = whole.unwrap();
+            let mut data = std::ptr::null_mut();
+            whole.Map(0, None, Some(&mut data)).unwrap_or_else(|e| panic!("the pool heap not mapped: {e}"));
+            let at = data as usize;
+            eprintln!("pool heap mapped for the CPU at {at:#x} (under 1 TiB: {})", at + POOL as usize <= 1 << 40);
+            // The CPU writes the last two pages; tiles 0, 1 show them swapped.
+            let cpu = data.cast::<u8>();
+            let last = POOL - 2 * K;
+            std::ptr::write_bytes(cpu.add(last as usize), 0x11, K as usize);
+            std::ptr::write_bytes(cpu.add((last + K) as usize), 0x22, K as usize);
+            let mut rig = Rig::new(&device).unwrap();
+            let mut reserved: Option<ID3D12Resource> = None;
+            // A reserved buffer the size of the title's 16 GB space.
+            device
+                .CreateReservedResource(&buffer_desc(16 << 30, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_RESOURCE_STATE_COMMON, None, &mut reserved)
+                .unwrap_or_else(|e| panic!("no reserved buffer of 16 GB: {e}"));
+            let reserved = reserved.unwrap();
+            let one = D3D12_TILE_REGION_SIZE { NumTiles: 1, UseBox: false.into(), Width: 1, Height: 1, Depth: 1 };
+            for (tile, page) in [(0u32, (last / K + 1) as u32), (1, (last / K) as u32), (262_143, (last / K) as u32)] {
+                let start = D3D12_TILED_RESOURCE_COORDINATE { X: tile, Y: 0, Z: 0, Subresource: 0 };
+                let (flags, count) = (D3D12_TILE_RANGE_FLAG_NONE, 1u32);
+                rig.queue.UpdateTileMappings(&reserved, 1, Some(&start), Some(&one), &heap, 1, Some(&flags), Some(&page), Some(&count), D3D12_TILE_MAPPING_FLAG_NONE);
+            }
+            if let Err(e) = rig.device.GetDeviceRemovedReason() {
+                panic!("the device was removed by the tile mappings: {e}");
+            }
+            let got = rig.fetch(&reserved, 0, 2 * K as usize).unwrap();
+            let end = rig.fetch(&reserved, (16u64 << 30) - K, K as usize).unwrap();
+            let right = got[..K as usize].iter().all(|&b| b == 0x22) && got[K as usize..].iter().all(|&b| b == 0x11) && end.iter().all(|&b| b == 0x11);
+            eprintln!("tiles of the 16 GB reserved buffer show the pool heap's last pages: {right}");
+            assert!(right);
+            whole.Unmap(0, None);
+        }
+    }
 }

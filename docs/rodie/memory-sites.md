@@ -275,3 +275,23 @@ What that needs, to be checked before building it:
    pages, each page must be mapped by the title at one CPU address only, in order (a
    D3D12 heap page has one). `CopyPageMappings` now logs its pool once per pool; one short
    run says which it is.
+
+### The pool, counted (run of 1 December 15:43, `VICTORY_RODIE_CENSUS=1`)
+
+The pool is the 3,977 MB of physical pages at 0xa7e000000 (63,632 pages of 64 KiB, flags
+0x23, placed by xmem; the same address every run). Over three minutes, every minute:
+63,632 pages mapped (all of it), from 63 sections, in order inside each; **0** physical
+pages shown twice in it; **0** of its pages mapped by the CPU anywhere else; the only other
+mappings of them are the GPU's aliases in the 16 GB spaces (11,000-67,000), which tile
+mappings replace. So the pool can be one heap, page `i` of the heap at the pool's page `i`.
+
+### One heap the size of the pool, on the card (`card_one_heap_the_size_of_the_title_page_pool`)
+
+A custom heap of 0xf8900000 bytes in the PC's memory (write-back, L0): made in 0.25 s, one
+buffer over all of it mapped for the CPU, a reserved buffer of 16 GB tile-mapped from its
+last pages (to the 16 GB buffer's last tile too): the card reads them right. **But the CPU
+mapping is at 0x186fff10000, above 1 TiB**, and xmem gives the title's GPU memory 40 bits
+(its ray tracing loads through raw 40-bit addresses). The card never reads the pool at its
+own addresses (no window there in the traces: it reads the 16 GB aliases), so the pool
+above 1 TiB may be fine; whether the title itself takes it there is tried with
+`VICTORY_RODIE_POOL_HIGH=1` (xmem places only the pool above 1 TiB).

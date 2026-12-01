@@ -95,7 +95,14 @@ pub extern "system" fn XMemVirtualAlloc(
     if !base.is_null() {
         materialize_for(base as usize, size, Touch::TitleCall);
     }
-    let (lowest, highest) = address_range(flags);
+    let (mut lowest, mut highest) = address_range(flags);
+    // Rodie (`VICTORY_RODIE_POOL_HIGH=1`): the title's page pool (3,977 MB,
+    // flags 0x23, build b99f876b…) above 1 TiB, where a D3D12 heap's mapping
+    // lies (`docs/rodie/memory-sites.md`): does the title take it there?
+    if base.is_null() && size == 0xf890_0000 && flags == 0x23 && std::env::var_os("VICTORY_RODIE_POOL_HIGH").is_some_and(|v| v == "1") {
+        (lowest, highest) = (1 << 40, (1 << 47) - 1);
+        tracing::info!("rodie: the title's page pool placed above 1 TiB (VICTORY_RODIE_POOL_HIGH)");
+    }
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
         HighestEndingAddress: highest as *mut c_void,
