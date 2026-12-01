@@ -171,6 +171,12 @@ pub(crate) fn placed(start: u64, len: u64) -> Option<(crate::inplace::Placed, u6
 /// destination is not in a space (the caller maps as before).
 pub(crate) fn map(queue: &ID3D12CommandQueue, destination: u64, ranges: &[(u32, u32, u32)]) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
+    // `VICTORY_RODIE_TILEPOOL_NOMAP=1`: the pool a heap, no tile mapped (to
+    // tell whether the tile mappings are what removes the device).
+    static NOMAP: OnceLock<bool> = OnceLock::new();
+    if *NOMAP.get_or_init(|| std::env::var_os("VICTORY_RODIE_TILEPOOL_NOMAP").is_some_and(|v| v == "1")) {
+        return true;
+    }
     let Some(base) = space_of(destination) else {
         STATS[3].fetch_add(1, Relaxed);
         return false;
