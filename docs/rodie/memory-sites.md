@@ -193,3 +193,19 @@ table, then makes the buffer). Nearly all `0x0009` buffers are made empty (23 of
 given contents): the title writes them after making them, in the tile pool, and the layer
 then finds the writes and copies them. That is the port: a `0x0009` buffer made by the
 creation function gets memory the card reads where it is, so its writes need no copy.
+
+## The pool port (`VICTORY_RODIE_POOL=1`, off; 1 December)
+
+Port 1's way, for the 16 GB tile pool space: title memory there (windows and title buffers)
+is used in place instead of copied. The heaps are opened on the pool's section (its
+physical pages, 64 MB parts through views of ours), not on the space's addresses: a
+window in one or more pages that follow one another in the section is a buffer placed at
+their offset in that part's heap, so the card reads the bytes the title's CPU writes, where
+it writes them. A page the title maps elsewhere lets go of what was in place over the old
+address (`title_memory_freeing`, as for port 1); the heap stays, the same memory.
+
+What to watch in game: whether windows there are placed (port 1's line counts regions and
+buffers, and why any were refused: "pool space not one stretch of a section" is a window
+over scattered pages), what the frame and the submitting thread gain, and the risk known
+from level 3 in place — memory the title rewrites before the card has read the frame
+(flickering or wrong geometry, glass).

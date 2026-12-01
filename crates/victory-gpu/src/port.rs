@@ -104,9 +104,115 @@ static BOUNDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 
 /// Whether `[at, at + len)` may be ported: in the title's 32-bit graphics
-/// memory.
+/// memory, or (rodie's pool port) in its 16 GB tile pool space.
 pub(crate) fn wanted(at: u64, len: u64) -> bool {
-    on() && at.checked_add(len).is_some_and(|end| end <= LOW && len > 0)
+    on() && at.checked_add(len).is_some_and(|end| len > 0 && (end <= LOW || (pool_on() && POOL_SPACE.start <= at && end <= POOL_SPACE.end)))
+}
+
+// Rodie's pool port (`docs/rodie/memory-sites.md`): the title's 16 GB GPU
+// address space at 0x500000000 shows pages of its tile pool, mapped one at a
+// time where the title wants them (`CopyPageMappings`); most of the memory
+// copied to the card every frame is the title's short-lived buffers of kind
+// 0x0009 there, made empty and written afterwards. Here such memory is used
+// in place like port 1's heap, but the heaps are opened on the pool's
+// section (the physical pages), not on the space's addresses: one heap
+// holds many scattered pages of the space, and a page mapped elsewhere
+// later is the same memory at the same offset of the heap.
+
+/// The title's 16 GB tile pool space (allocated at image +0x1e1d03e).
+const POOL_SPACE: std::ops::Range<u64> = 0x5_0000_0000..0x9_0000_0000;
+
+/// The bytes of one heap opened on the pool's section.
+const POOL_CHUNK: u64 = 64 << 20;
+
+/// `VICTORY_RODIE_POOL=1`: the pool port (off by default).
+fn pool_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_RODIE_POOL").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// A part of a section opened as a heap through a view of ours.
+struct PoolRegion {
+    section: usize,
+    offset: u64,
+    end: u64,
+    heap: ID3D12Heap,
+}
+
+// SAFETY: D3D12 heaps are free-threaded.
+unsafe impl Send for PoolRegion {}
+
+static POOL_REGIONS: Mutex<Vec<PoolRegion>> = Mutex::new(Vec::new());
+
+/// [`place_in`] for the pool space: the section stretch under `[start,
+/// start + len)`, a heap on that part of the section (opened if none is),
+/// and a buffer placed at the stretch's offset in it.
+fn place_in_pool(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, (usize, String)> {
+    let at = start & !(K64 - 1);
+    let end = (start + len.max(1)).next_multiple_of(K64);
+    let Some((first, _, section, first_offset)) = stretch(at as usize, (end - at) as usize) else {
+        return Err((3, format!("pool space not one stretch of a section: {:?}", cover(at as usize, (end - at) as usize))));
+    };
+    let offset = first_offset + (at - first as u64);
+    let bytes = end - at;
+    let mut regions = POOL_REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+    let i = match regions.iter().position(|r| r.section == section && r.offset <= offset && offset + bytes <= r.end) {
+        Some(i) => i,
+        None => {
+            // A chunk of the section around it, or only what was asked
+            // for where the section is shorter than the chunk.
+            let chunk = offset & !(POOL_CHUNK - 1);
+            let fits = |r: &PoolRegion| r.section == section && r.offset < chunk + POOL_CHUNK && chunk < r.end;
+            let region = if offset + bytes <= chunk + POOL_CHUNK && !regions.iter().any(fits) {
+                open_pool_region(device, section, chunk, POOL_CHUNK).or_else(|_| open_pool_region(device, section, offset, bytes))?
+            } else {
+                open_pool_region(device, section, offset, bytes)?
+            };
+            STATS[0].fetch_add(1, Ordering::Relaxed);
+            STATS[1].fetch_add(region.end - region.offset, Ordering::Relaxed);
+            regions.push(region);
+            regions.len() - 1
+        }
+    };
+    let region = &regions[i];
+    let buffer = crate::inplace::place(device, &region.heap, offset - region.offset, bytes).map_err(|e| (6, format!("no buffer placed in the pool's heap: {e}")))?;
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
+    Ok(Placed { buffer, heap: region.heap.clone(), gpu, bias: start - at })
+}
+
+/// Opens `[offset, offset + bytes)` of `section` as a heap through a view of ours.
+fn open_pool_region(device: &ID3D12Device, section: usize, offset: u64, bytes: u64) -> Result<PoolRegion, (usize, String)> {
+    // SAFETY: the section of a view the title has; the runtime keeps its
+    // handle open while a view of it is there. A range past its end fails.
+    let view = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, (offset >> 32) as u32, offset as u32, bytes as usize) }.Value as usize;
+    if view == 0 {
+        return Err((5, format!("no view of the pool's section: {}", std::io::Error::last_os_error())));
+    }
+    let unmap = || {
+        // SAFETY: our own view, nothing opened on it.
+        unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ }) };
+    };
+    if !committed(view, bytes as usize) {
+        unmap();
+        return Err((4, "pages of the pool's section are not committed".to_owned()));
+    }
+    match crate::inplace::open(device, crate::inplace::From::Part(view, bytes as usize)) {
+        Ok(heap) => {
+            tracing::info!(
+                section = format_args!("{section:#x}"),
+                offset = format_args!("{offset:#x}"),
+                bytes,
+                "rodie pool port: a part of the tile pool's pages opened as a host heap through a view of ours"
+            );
+            // shortcut: the view stays mapped for good, as port 1's.
+            Ok(PoolRegion { section, offset, end: offset + bytes, heap })
+        }
+        Err(e) => {
+            unmap();
+            Err((5, format!("refused by the host: {e}")))
+        }
+    }
 }
 
 /// Title memory `[start, start + len)` in place, if [`wanted`] and the
@@ -145,6 +251,9 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
 /// len)`, opened if none does, and a buffer placed in it. `Err` with the
 /// statistic to count and why.
 pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, (usize, String)> {
+    if start >= LOW {
+        return place_in_pool(device, start, len);
+    }
     let at = start & !(K64 - 1);
     let end = (start + len.max(1)).next_multiple_of(K64);
     let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
