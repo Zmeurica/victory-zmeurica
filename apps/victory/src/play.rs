@@ -133,6 +133,12 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_SLOT_EVICT", "1"),
     ("VICTORY_ALLOCATOR_TRIM", "1"),
     ("VICTORY_BUDGET_PACK", "1"),
+    // The card's budget is the lowest answer of the last ten seconds: with the
+    // highest the card filled past the low one after minutes of play and the
+    // frames took a second (run of 1 December 17:07); the low one keeps the
+    // frame rate, at the cost of distant trees that come and go while new
+    // textures wait for room (to be dealt with; 2026-12-01).
+    ("VICTORY_BUDGET_LOW", "1"),
 ];
 
 /// Path settings a start keeps from its surroundings; every other

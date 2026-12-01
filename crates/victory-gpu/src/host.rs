@@ -5173,6 +5173,7 @@ fn late_line(frames: f64) {
     crate::rodie::line(frames);
     crate::rodie::lengths_line();
     crate::tilepool::line();
+    #[cfg(feature = "diagnostics")]
     crate::book::census_line();
     crate::host::rec::line(frames);
     crate::picked::log(frames);
