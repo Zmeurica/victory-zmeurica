@@ -153,8 +153,10 @@ extern "system" fn make_buffer_spy(a: usize, b: usize, c: usize, d: usize, e: us
     {
         let len = (o[1] & 0xffff_ffff) * ((o[1] >> 32) & 0xffff);
         let kind = (o[1] >> 48) as u16;
-        let given = words(b).is_some_and(|w| w[0] != 0 && w[1] != 0);
-        tally(kind, len, o[3], given, caller());
+        if spy_buffers() > 0 {
+            let given = words(b).is_some_and(|w| w[0] != 0 && w[1] != 0);
+            tally(kind, len, o[3], given, caller());
+        }
         victory_hle::rodie_title_buffer(o[3], len, kind);
         if o[7] != o[3] && o[7] != 0 {
             victory_hle::rodie_title_buffer(o[7], len, kind);
@@ -180,9 +182,12 @@ extern "system" fn make_buffer_spy(a: usize, b: usize, c: usize, d: usize, e: us
 #[cfg(windows)]
 fn ports() -> Vec<TitleHook> {
     let mut ports = Vec::new();
-    if spy_buffers() > 0 {
+    // `VICTORY_RODIE_LENGTHS=1` needs every buffer the title makes told
+    // (the spy's hook, logging nothing unless asked to).
+    let lengths = std::env::var("VICTORY_RODIE_LENGTHS").is_ok_and(|v| v.trim() == "1");
+    if spy_buffers() > 0 || lengths {
         ports.push(TitleHook {
-            name: "buffer creation, spied (VICTORY_RODIE_SPY_BUFFERS)",
+            name: "buffer creation, watched (VICTORY_RODIE_SPY_BUFFERS, VICTORY_RODIE_LENGTHS)",
             rva: MAKE_BUFFER,
             expect: MAKE_BUFFER_START,
             target: || make_buffer_spy as usize,

@@ -188,10 +188,11 @@ pub(crate) fn copied(at: u64, bytes: u64) {
 
 
 
-/// Buffers by the title's own buffer creation (`+0x6dc20`, rodie's spy
-/// hook): by the start of their memory, the end and the kind the title gave
-/// them (`docs/rodie/memory-sites.md`).
-static TITLE_BUFFERS: Mutex<BTreeMap<u64, (u64, u16)>> = Mutex::new(BTreeMap::new());
+/// Buffers by the title's own buffer creation (`+0x6dc20`, rodie's hook on
+/// it): by the start of their memory, the end and the kind the title gave
+/// them (`docs/rodie/memory-sites.md`). A buffer made over memory another
+/// one had takes its place (the older is gone: the title reuses its pools).
+static TITLE_BUFFERS: std::sync::RwLock<BTreeMap<u64, (u64, u16)>> = std::sync::RwLock::new(BTreeMap::new());
 
 /// Per kind: refreshes and bytes copied since the last line; buffers made
 /// and their bytes since the start.
@@ -201,24 +202,79 @@ static BY_KIND: Mutex<Option<BTreeMap<u16, [u64; 4]>>> = Mutex::new(None);
 /// creation made.
 static NO_KIND: AtomicU64 = AtomicU64::new(0);
 
+/// `VICTORY_RODIE_LENGTHS=1`: asks for title memory with no length (root
+/// views) inside a buffer the title's creation made are given that buffer's
+/// end (`crate::shadow`), so they can be placed like any sized ask instead
+/// of copied. Off by default.
+pub(crate) fn lengths() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_RODIE_LENGTHS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Asks given a length by [`buffer_end`] since the start, and asks with no
+/// length it found no buffer for.
+static LENGTHS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// The title's buffer creation made a buffer of `kind` over `[start, start + len)`.
 pub(crate) fn title_buffer(start: u64, len: u64, kind: u16) {
-    if !on() || len == 0 {
+    if !(on() || lengths()) || len == 0 {
         return;
     }
-    TITLE_BUFFERS.lock().unwrap_or_else(|e| e.into_inner()).insert(start, (start + len, kind));
+    insert_buffer(&mut TITLE_BUFFERS.write().unwrap_or_else(|e| e.into_inner()), start, len, kind);
+    if !on() {
+        return;
+    }
     let mut by = BY_KIND.lock().unwrap_or_else(|e| e.into_inner());
     let e = by.get_or_insert_with(BTreeMap::new).entry(kind).or_insert([0; 4]);
     e[2] += 1;
     e[3] += len;
 }
 
+/// Puts a buffer in `map`, taking the place of every one it overlaps.
+fn insert_buffer(map: &mut BTreeMap<u64, (u64, u16)>, start: u64, len: u64, kind: u16) {
+    let end = start + len;
+    if let Some((&s, &(e, _))) = map.range(..start).next_back()
+        && e > start
+    {
+        map.remove(&s);
+    }
+    let over: Vec<u64> = map.range(start..end).map(|(s, _)| *s).collect();
+    for s in over {
+        map.remove(&s);
+    }
+    map.insert(start, (end, kind));
+}
+
+fn buffer_in(map: &BTreeMap<u64, (u64, u16)>, at: u64) -> Option<(u64, u16)> {
+    map.range(..=at).next_back().filter(|(_, (end, _))| at < *end).map(|(_, v)| *v)
+}
+
+/// The end of the title's buffer holding `at`, with [`lengths`] on.
+pub(crate) fn buffer_end(at: u64) -> Option<u64> {
+    if !lengths() {
+        return None;
+    }
+    let found = buffer_in(&TITLE_BUFFERS.read().unwrap_or_else(|e| e.into_inner()), at).map(|(end, _)| end);
+    LENGTHS[usize::from(found.is_none())].fetch_add(1, Ordering::Relaxed);
+    found
+}
+
+/// For the frame-rate line.
+pub(crate) fn lengths_line() {
+    if !lengths() {
+        return;
+    }
+    tracing::info!(
+        "rodie lengths (VICTORY_RODIE_LENGTHS=1): asks with no length given their title buffer's end since the start: {}, none found for: {}; title buffers known: {}",
+        LENGTHS[0].load(Ordering::Relaxed),
+        LENGTHS[1].load(Ordering::Relaxed),
+        TITLE_BUFFERS.read().unwrap_or_else(|e| e.into_inner()).len()
+    );
+}
+
 /// Counts a copy to the kind of the title's buffer it lies in.
 fn count_kind(at: u64, bytes: u64) {
-    let kind = {
-        let b = TITLE_BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
-        b.range(..=at).next_back().filter(|(_, (end, _))| at < *end).map(|(_, (_, k))| *k)
-    };
+    let kind = buffer_in(&TITLE_BUFFERS.read().unwrap_or_else(|e| e.into_inner()), at).map(|(_, k)| k);
     match kind {
         Some(k) => {
             let mut by = BY_KIND.lock().unwrap_or_else(|e| e.into_inner());
@@ -506,6 +562,19 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_buffer_made_over_older_ones_takes_their_place() {
+        let mut m = std::collections::BTreeMap::new();
+        super::insert_buffer(&mut m, 0x1000, 0x1000, 9);
+        super::insert_buffer(&mut m, 0x3000, 0x100, 9);
+        assert_eq!(super::buffer_in(&m, 0x1800), Some((0x2000, 9)));
+        // Over the end of the first and the start of the second: both go.
+        super::insert_buffer(&mut m, 0x1800, 0x1900, 8);
+        assert_eq!(super::buffer_in(&m, 0x1000), None);
+        assert_eq!(super::buffer_in(&m, 0x30ff), Some((0x3100, 8)));
+        assert_eq!(super::buffer_in(&m, 0x3100), None);
+        assert_eq!(m.len(), 1);
+    }
     #[test]
     fn copies_are_counted_to_the_buffer_they_lie_in() {
         let site = super::Site { module: 1, offset: 0x1234, then: 0 };

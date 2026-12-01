@@ -209,3 +209,22 @@ buffers, and why any were refused: "pool space not one stretch of a section" is 
 over scattered pages), what the frame and the submitting thread gain, and the risk known
 from level 3 in place — memory the title rewrites before the card has read the frame
 (flickering or wrong geometry, glass).
+
+The constructor +0x4ec5430 has 4 direct callers: +0x213e622, +0x2477f58, +0x4ec5398,
++0x4ec59e8.
+
+## Lengths from the title (`VICTORY_RODIE_LENGTHS=1`, off; 1 December)
+
+Run of 15:09 with the pool port: windows of the pool space are 6 MB asks over scattered
+pages (4,600 refused whole); the layer's own placing in part already put 4,132 of them
+in place (857 MB). What stays copied is mostly asks with no length (root views): placing
+those in part is off since the stretched triangles of 30 November, because the layer
+could only guess how far such a view reads.
+
+The title knows: every buffer it makes goes through its creation function, which rodie's
+hook watches. With the switch, the hook tells every buffer made (start, length, kind) to
+a table (`crate::rodie`; a buffer made over older ones takes their place, as the title
+reuses its pools), and an ask with no length inside such a buffer is given that buffer's
+end (`shadow::loose_sized`, buffers up to 4 MiB): a sized ask like any other, placed in
+part where its pages allow. The frame-rate line says how many asks were given a length
+and how many found no buffer.

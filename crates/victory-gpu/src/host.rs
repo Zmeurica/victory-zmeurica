@@ -5147,6 +5147,7 @@ fn late_line(frames: f64) {
     crate::port_cbv::log(frames);
     uav_pool_line(frames);
     crate::rodie::line(frames);
+    crate::rodie::lengths_line();
     crate::host::rec::line(frames);
     crate::picked::log(frames);
     #[cfg(feature = "diagnostics")]

@@ -6038,7 +6038,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             Some(_) => {}
             None => {
                 drop(map);
-                return loose(address, end, len <= 1, any);
+                return loose_sized(address, end, len <= 1, any);
             }
         }
     }
@@ -6051,7 +6051,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         .map(|(k, _)| *k);
     let Some(key) = key else {
         drop(map);
-        return loose(address, end, len <= 1, any);
+        return loose_sized(address, end, len <= 1, any);
     };
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
@@ -6440,6 +6440,20 @@ static BY_ADDRESS_ON_CARD: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(s
 /// card's own memory (else in the PC's, where shaders read it over the bus).
 pub(crate) fn by_address_on_card(start: u64) -> bool {
     BY_ADDRESS_ON_CARD.lock().unwrap_or_else(|e| e.into_inner()).contains(&start)
+}
+
+/// [`loose`], an ask with no length given the end of the title buffer it
+/// lies in where rodie knows it (`VICTORY_RODIE_LENGTHS=1`): what the title
+/// made, not a guess of how far a root view reads.
+fn loose_sized(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
+    // (Up to 4 MiB: a longer buffer, not in place, would be a long copy.)
+    if unsized_ask
+        && let Some(buffer_end) = crate::rodie::buffer_end(address)
+        && buffer_end - address <= 4 << 20
+    {
+        return loose(address, buffer_end.max(end), false, any);
+    }
+    loose(address, end, unsized_ask, any)
 }
 
 /// Copies of title memory outside buffers, by (start, length).
