@@ -193,6 +193,9 @@ pub(crate) fn map(queue: &ID3D12CommandQueue, destination: u64, ranges: &[(u32, 
         if u64::from(tile) + u64::from(count) > SPACE / PAGE {
             break;
         }
+        if count == 0 {
+            continue;
+        }
         let coordinate = D3D12_TILED_RESOURCE_COORDINATE { X: tile, Y: 0, Z: 0, Subresource: 0 };
         let size = D3D12_TILE_REGION_SIZE { NumTiles: count, UseBox: false.into(), Width: count, Height: 1, Depth: 1 };
         // SAFETY: live objects; one region, one range of `n` tiles.
@@ -208,6 +211,24 @@ pub(crate) fn map(queue: &ID3D12CommandQueue, destination: u64, ranges: &[(u32, 
                 Some(&offset),
                 Some(&n),
                 D3D12_TILE_MAPPING_FLAG_NONE,
+            );
+        }
+        // Which call removed the device, if one did (said once).
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if let Some(host) = crate::host::host()
+            // SAFETY: a plain query of the live device.
+            && let Err(e) = unsafe { host.device.GetDeviceRemovedReason() }
+            && !SAID.swap(true, Relaxed)
+        {
+            tracing::error!(
+                destination = format_args!("{destination:#x}"),
+                tile,
+                kind,
+                start,
+                count,
+                pool_pages,
+                error = %e,
+                "rodie tile pool: the device was removed at this tile mapping (or before it)"
             );
         }
         STATS[0].fetch_add(1, Relaxed);
