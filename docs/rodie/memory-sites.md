@@ -228,3 +228,31 @@ reuses its pools), and an ask with no length inside such a buffer is given that 
 end (`shadow::loose_sized`, buffers up to 4 MiB): a sized ask like any other, placed in
 part where its pages allow. The frame-rate line says how many asks were given a length
 and how many found no buffer.
+
+## Can the card tile-map the pool? Tested on the RX 9070 XT (1 December)
+
+`VICTORY_TEST_CARD=1 cargo test -p victory-gpu --lib card_tile -- --nocapture --test-threads=1`
+(skipped without the switch). A reserved buffer of 16 tiles, tiles mapped to pages 5, 2,
+7, 5 of a heap (scattered, out of order, one page twice), then a remap:
+
+| Heap | Tile mappings | Card reads the pages | CPU write seen by the card | Card write seen by the CPU |
+|---|---|---|---|---|
+| opened on a committed section (`OpenExistingHeapFromFileMapping`) | **refused, device removed** (`DXGI_ERROR_INVALID_CALL`) | | | |
+| opened on a view of a reserved section (`OpenExistingHeapFromAddress1`, how the pool is made) | **refused, device removed** | | | |
+| default heap, card memory (control) | taken | right | | |
+| custom heap in the PC's memory, write-back, L0, made by the card | taken | right | yes | yes |
+
+So the inherited note holds on AMD too: heaps opened on the PC's memory (shared, cross-adapter)
+cannot be tile-mapped; it is the runtime refusing the call, not the driver failing. But a heap
+the card makes in the PC's memory can be, and the CPU and the card see each other's writes
+through it. The way to a pool port with no copies is then the other way round: the title's
+pool lives in such a heap from the start (its CPU address the heap's mapping), and each
+`CopyPageMappings` becomes `UpdateTileMappings` on one reserved buffer over the 16 GB space.
+
+What that needs, to be checked before building it:
+1. how the pool's own CPU mapping is placed: a D3D12 heap's mapping is at an address the
+   driver chooses, so the title must take the address it is given (or xmem must be able to
+   hand it that one);
+2. that the title's CPU never touches the 16 GB space itself (a D3D12 heap cannot be mapped a
+   second time at other addresses): the guard faults found no writes there; reads are not
+   known yet.

@@ -1981,4 +1981,252 @@ pub(crate) mod tests {
             mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE);
         }
     }
+
+    /// The first hardware adapter's device (never the software one), for
+    /// the tests that ask a card's driver what it takes.
+    fn card() -> Option<ID3D12Device> {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Dxgi::*;
+        // SAFETY: plain DXGI queries and device creation.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+            for i in 0.. {
+                let adapter: IDXGIAdapter1 = factory.EnumAdapters1(i).ok()?;
+                let desc = adapter.GetDesc1().ok()?;
+                if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                    continue;
+                }
+                let name = String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').to_owned();
+                eprintln!("card: {name}");
+                let mut device: Option<ID3D12Device> = None;
+                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
+                return device;
+            }
+            None
+        }
+    }
+
+    /// Rodie's question for the pool port (`docs/rodie/memory-sites.md`):
+    /// does the card take tile mappings of a reserved buffer into a heap
+    /// opened on the PC's memory, scattered pages in any order, as the
+    /// title's `CopyPageMappings` maps its pool? The module's notes say such
+    /// mappings remove the device (learned on another tree and card). Run
+    /// on the card only when asked: `VICTORY_TEST_CARD=1 cargo test -p
+    /// victory-gpu --lib card_tile -- --nocapture`. Both ways of opening:
+    /// a committed section's heap, and the address of a committed view of a
+    /// reserved section (how `xmem` makes the pool).
+    #[test]
+    fn card_tile_mappings_into_a_heap_opened_on_the_pcs_memory() {
+        if std::env::var_os("VICTORY_TEST_CARD").is_none_or(|v| v != "1") {
+            return;
+        }
+        // The debug layer says why a call is refused (VICTORY_TEST_DEBUG=1).
+        if std::env::var_os("VICTORY_TEST_DEBUG").is_some_and(|v| v == "1") {
+            let mut debug: Option<ID3D12Debug> = None;
+            // SAFETY: plain query; enabled before any device is made.
+            unsafe {
+                if D3D12GetDebugInterface(&mut debug).is_ok()
+                    && let Some(d) = debug
+                {
+                    d.EnableDebugLayer();
+                }
+            }
+        }
+        let said = |device: &ID3D12Device| {
+            // SAFETY: plain queries of the debug layer's stored messages.
+            unsafe {
+                if let Ok(q) = device.cast::<ID3D12InfoQueue>() {
+                    for i in 0..q.GetNumStoredMessages() {
+                        let mut len = 0usize;
+                        let _ = q.GetMessage(i, None, &mut len);
+                        let mut buf = vec![0u64; len.div_ceil(8)];
+                        let m = buf.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                        if q.GetMessage(i, Some(m), &mut len).is_ok() {
+                            eprintln!("  debug layer: {}", String::from_utf8_lossy(std::slice::from_raw_parts((*m).pDescription, (*m).DescriptionByteLength)));
+                        }
+                    }
+                }
+            }
+        };
+        const K: usize = 64 << 10;
+        const PAGES: usize = 8;
+        let one = D3D12_TILE_REGION_SIZE { NumTiles: 1, UseBox: false.into(), Width: 1, Height: 1, Depth: 1 };
+        let map = |rig: &Rig, reserved: &ID3D12Resource, heap: &ID3D12Heap, tile: u32, page: u32| {
+            let start = D3D12_TILED_RESOURCE_COORDINATE { X: tile, Y: 0, Z: 0, Subresource: 0 };
+            let flags = D3D12_TILE_RANGE_FLAG_NONE;
+            let count = 1u32;
+            // SAFETY: live objects of this test; one region of one tile.
+            unsafe {
+                rig.queue.UpdateTileMappings(reserved, 1, Some(&start), Some(&one), heap, 1, Some(&flags), Some(&page), Some(&count), D3D12_TILE_MAPPING_FLAG_NONE);
+            }
+        };
+        for reserve in [false, true] {
+            let device = card().expect("a hardware D3D12 device");
+            let how = if reserve { "a view of a reserved section (as xmem's pool)" } else { "a committed section" };
+            // SAFETY (the whole round): the section, view, heap and buffers
+            // made here, released at its end.
+            unsafe {
+                let section = mem::CreateFileMappingW(
+                    windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE,
+                    std::ptr::null(),
+                    mem::PAGE_READWRITE | if reserve { mem::SEC_RESERVE } else { mem::SEC_COMMIT },
+                    0,
+                    (PAGES * K) as u32,
+                    std::ptr::null(),
+                );
+                assert!(!section.is_null());
+                let view = mem::MapViewOfFile(section, mem::FILE_MAP_ALL_ACCESS, 0, 0, PAGES * K).Value.cast::<u8>();
+                assert!(!view.is_null());
+                if reserve {
+                    assert!(!mem::VirtualAlloc(view.cast(), PAGES * K, mem::MEM_COMMIT, mem::PAGE_READWRITE).is_null());
+                }
+                // Page p holds bytes (p * 37 + i) mod 251.
+                for p in 0..PAGES {
+                    for i in 0..K {
+                        *view.add(p * K + i) = ((p * 37 + i) % 251) as u8;
+                    }
+                }
+                let heap = if reserve { open(&device, From::Part(view as usize, PAGES * K)) } else { open(&device, From::Section(section as usize)) };
+                let heap = heap.unwrap_or_else(|e| panic!("{how}: the heap not opened: {e}"));
+                let mut rig = Rig::new(&device).unwrap();
+                // A reserved buffer of 16 tiles; tiles 0, 1, 2 shown from
+                // heap pages 5, 2, 7 (scattered, out of order); tile 3 from
+                // page 5 again (one page at two places, as kind 1 maps).
+                let mut reserved: Option<ID3D12Resource> = None;
+                device
+                    .CreateReservedResource(&buffer_desc((16 * K) as u64, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_RESOURCE_STATE_COMMON, None, &mut reserved)
+                    .unwrap_or_else(|e| panic!("{how}: no reserved buffer: {e}"));
+                let reserved = reserved.unwrap();
+                let pages: [u32; 4] = [5, 2, 7, 5];
+                for (tile, &page) in pages.iter().enumerate() {
+                    map(&rig, &reserved, &heap, tile as u32, page);
+                }
+                if let Err(e) = rig.device.GetDeviceRemovedReason() {
+                    eprintln!("{how}: the device was removed by the tile mappings: {e}");
+                    said(&device);
+                    continue;
+                }
+                eprintln!("{how}: tile mappings made, the device stands");
+                // The card reads tiles 0..4: pages 5, 2, 7, 5 of the PC's memory.
+                let got = rig
+                    .fetch(&reserved, 0, 4 * K)
+                    .unwrap_or_else(|e| panic!("{how}: the card's read failed: {e} (removed: {:?})", rig.device.GetDeviceRemovedReason()));
+                for (tile, &page) in pages.iter().enumerate() {
+                    let want = std::slice::from_raw_parts(view.add(page as usize * K), K);
+                    assert!(&got[tile * K..(tile + 1) * K] == want, "{how}: tile {tile} does not show page {page}");
+                }
+                eprintln!("{how}: the card reads the scattered pages through the reserved buffer");
+                // The card writes tile 1: it lands in page 2 of the PC's memory.
+                rig.store(&reserved, K as u64 + 100, &[0xa5; 300]).unwrap_or_else(|e| panic!("{how}: the card's write failed: {e}"));
+                assert!(std::slice::from_raw_parts(view.add(2 * K + 100), 300).iter().all(|&b| b == 0xa5), "{how}: the card's write to tile 1 is not in page 2");
+                // The CPU writes page 7 again: the card reads the new bytes through tile 2.
+                std::ptr::write_bytes(view.add(7 * K), 0x3c, 4096);
+                let again = rig.fetch(&reserved, 2 * K as u64, 4096).unwrap();
+                assert!(again.iter().all(|&b| b == 0x3c), "{how}: the CPU's new bytes in page 7 are not what tile 2 shows");
+                // Remapped: tile 0 to page 1 (as the title maps a page elsewhere).
+                map(&rig, &reserved, &heap, 0, 1);
+                let moved = rig.fetch(&reserved, 0, K).unwrap();
+                assert!(moved == std::slice::from_raw_parts(view.add(K), K), "{how}: tile 0 remapped does not show page 1");
+                eprintln!("{how}: writes both ways and a remap hold; the device stands");
+                drop((reserved, heap, rig));
+                mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: view.cast() });
+                windows_sys::Win32::Foundation::CloseHandle(section);
+            }
+        }
+    }
+
+    /// The controls of [`card_tile_mappings_into_a_heap_opened_on_the_pcs_memory`]:
+    /// tile mappings into heaps the card makes itself, one in its own memory
+    /// and one in the PC's memory that the CPU reaches (a custom heap,
+    /// write-back pages, pool L0: what an opened heap is, but not shared).
+    /// The second is the other way to the pool port: the title's pool in
+    /// such a heap from the start.
+    #[test]
+    fn card_tile_mappings_into_heaps_the_card_makes() {
+        if std::env::var_os("VICTORY_TEST_CARD").is_none_or(|v| v != "1") {
+            return;
+        }
+        const K: usize = 64 << 10;
+        const PAGES: u64 = 8;
+        let one = D3D12_TILE_REGION_SIZE { NumTiles: 1, UseBox: false.into(), Width: 1, Height: 1, Depth: 1 };
+        for cpu in [false, true] {
+            let how = if cpu { "a custom heap in the PC's memory (write-back, L0)" } else { "a default heap in the card's memory" };
+            let device = card().expect("a hardware D3D12 device");
+            // SAFETY (the whole round): objects made here.
+            unsafe {
+                let props = if cpu {
+                    D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_CUSTOM,
+                        CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                        MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                        ..Default::default()
+                    }
+                } else {
+                    D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
+                };
+                let desc = D3D12_HEAP_DESC { SizeInBytes: PAGES * K as u64, Properties: props, Alignment: 0, Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS };
+                let mut heap: Option<ID3D12Heap> = None;
+                if let Err(e) = device.CreateHeap(&desc, &mut heap) {
+                    eprintln!("{how}: not made: {e}");
+                    continue;
+                }
+                let heap = heap.unwrap();
+                let mut rig = Rig::new(&device).unwrap();
+                // The bytes, written through a buffer placed over the whole heap.
+                let mut whole: Option<ID3D12Resource> = None;
+                let state = D3D12_RESOURCE_STATE_COMMON;
+                device.CreatePlacedResource(&heap, 0, &buffer_desc(PAGES * K as u64, D3D12_RESOURCE_FLAG_NONE), state, None, &mut whole).unwrap();
+                let whole = whole.unwrap();
+                let mut bytes = vec![0u8; PAGES as usize * K];
+                for (i, b) in bytes.iter_mut().enumerate() {
+                    *b = ((i / K * 37 + i % K) % 251) as u8;
+                }
+                let mut cpu_at: *mut u8 = std::ptr::null_mut();
+                if cpu {
+                    let mut data = std::ptr::null_mut();
+                    whole.Map(0, None, Some(&mut data)).unwrap();
+                    cpu_at = data.cast();
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), cpu_at, bytes.len());
+                } else {
+                    for p in 0..PAGES as usize {
+                        rig.store(&whole, (p * K) as u64, &bytes[p * K..(p + 1) * K]).unwrap();
+                    }
+                }
+                let mut reserved: Option<ID3D12Resource> = None;
+                device
+                    .CreateReservedResource(&buffer_desc((16 * K) as u64, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_RESOURCE_STATE_COMMON, None, &mut reserved)
+                    .unwrap();
+                let reserved = reserved.unwrap();
+                let pages: [u32; 4] = [5, 2, 7, 5];
+                for (tile, &page) in pages.iter().enumerate() {
+                    let start = D3D12_TILED_RESOURCE_COORDINATE { X: tile as u32, Y: 0, Z: 0, Subresource: 0 };
+                    let (flags, count) = (D3D12_TILE_RANGE_FLAG_NONE, 1u32);
+                    rig.queue.UpdateTileMappings(&reserved, 1, Some(&start), Some(&one), &heap, 1, Some(&flags), Some(&page), Some(&count), D3D12_TILE_MAPPING_FLAG_NONE);
+                }
+                if let Err(e) = rig.device.GetDeviceRemovedReason() {
+                    eprintln!("{how}: the device was removed by the tile mappings: {e}");
+                    continue;
+                }
+                let got = match rig.fetch(&reserved, 0, 4 * K) {
+                    Ok(g) => g,
+                    Err(e) => {
+                        eprintln!("{how}: the card's read failed: {e}");
+                        continue;
+                    }
+                };
+                let right = pages.iter().enumerate().all(|(tile, &page)| got[tile * K..(tile + 1) * K] == bytes[page as usize * K..(page as usize + 1) * K]);
+                eprintln!("{how}: tile mappings taken; the card reads the scattered pages right: {right}");
+                if cpu {
+                    // The CPU writes page 7 again; the card reads it through tile 2.
+                    std::ptr::write_bytes(cpu_at.add(7 * K), 0x3c, 4096);
+                    let again = rig.fetch(&reserved, 2 * K as u64, 4096).unwrap();
+                    eprintln!("{how}: the CPU's new bytes seen through the tile: {}", again.iter().all(|&b| b == 0x3c));
+                    // The card writes tile 1; the CPU reads it in page 2.
+                    rig.store(&reserved, K as u64 + 100, &[0xa5; 300]).unwrap();
+                    let seen = std::slice::from_raw_parts(cpu_at.add(2 * K + 100), 300).iter().all(|&b| b == 0xa5);
+                    eprintln!("{how}: the card's write seen by the CPU in page 2: {seen}");
+                }
+            }
+        }
+    }
 }
