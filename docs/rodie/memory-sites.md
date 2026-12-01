@@ -426,3 +426,27 @@ state (COPY_SOURCE) was not the resource's (RENDER_TARGET); to be checked withou
   buffer (FirstElement 2,111,592,088, NumElements 5,888): every limit it names is met, and it
   is refused all the same. So the reserved buffers are now of 4 GiB each (four to a 16 GB
   space); a tile range crossing from one to the next is cut there.
+
+### The premise does not hold (run of 1 December 16:55)
+
+The title maps its pool's pages at a second CPU address too: **62,860 of the 63,632 pages
+also at 0x100000000 onwards** (the first 16 GB space, flags 0x21, protection read-write),
+one page at a time with its own `XMemMapPhysicalPages`, in the pool's order. The census
+counted every mapping in 0x100000000-0x900000000 as the GPU's aliases and so missed it: the
+space at 0x500000000 is the GPU's (`CopyPageMappings`, books only, never touched by the CPU);
+the one at 0x100000000 is the title's own second view of the pool, real host views of the
+sections, and what the movie's decoder writes through (its planes then never reach the heap:
+the green movie, the black loading screen).
+
+A D3D12 heap has one CPU mapping, at the driver's address; the pool needs two (0xa7e000000 or
+wherever it is placed, and 0x100000000), plus the GPU's tile mappings. A heap that can be
+mapped at several CPU addresses (one opened on a section) cannot take tile mappings (removed
+the device, tested). So the pool as one D3D12 heap cannot show the title's memory as the
+title has it: **the tile-pool port, as designed, is shelved** (`VICTORY_RODIE_TILEPOOL`, off,
+stays in the tree with its findings). What would still work is a sync of the second view into
+the heap by write tracking, which brings back the copies the port was to remove.
+
+Also learned on the way, of use elsewhere: with Graphics Tools installed the debug layer works
+(`VICTORY_D3D12_DEBUG=1`, diagnostics build); views of reserved buffers must stay under 4 GiB of
+offset; tile mappings into a heap the card makes in the PC's memory work, and its mapping
+takes page protection.
