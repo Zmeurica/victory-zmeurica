@@ -321,3 +321,28 @@ changes only where the pool is. Every condition of the tile-pool port holds.
 4. The few touches of other code there (1-3 a run) are served from the heap through the books.
 
 Behind `VICTORY_RODIE_TILEPOOL=1`, off, then a controlled A/B and the pictures.
+
+## The tile-pool port, built (`VICTORY_RODIE_TILEPOOL=1`, off; 1 December)
+
+- `crate::tilepool` (victory-gpu): the pool's heap (custom, write-back, L0) and one buffer
+  over it mapped once; a reserved buffer of 16 GB per tiled space (0x100000000, 0x500000000),
+  made at its first use; `map` turns a `CopyPageMappings` batch into `UpdateTileMappings`
+  (kind 0 a run of pool pages, kind 1 one page repeated, kind 2 NULL tiles), on the queue
+  submissions go to (`Host::on_queue`), after the line of ours is drained (`before_sync`).
+- xmem: the pool's allocation (0xf8900000 bytes, flags 0x23, no address asked) returns the
+  heap's mapping; `XMemMapPhysicalPages` into it maps nothing: the books say which physical
+  page each pool page is, and each section gets a redirect (`Section::redirect`): its pages
+  that are in the pool have their bytes in the heap (`Section::window` answers there), so
+  DirectStorage's writes, the GPU side's reads of textures through the 16 GB aliases and
+  everything else that reaches physical pages meet the bytes the title writes. Bytes a page
+  had before it was mapped into the pool are moved into the heap first.
+- shadow: any ask or title buffer in a tiled space is that space's one in-place shadow
+  (the reserved buffer, bias 0); never let go by a remap.
+- Lines: the frame-rate line (tiles mapped, asks served) and xmem's 10-second line (pages
+  mapped into the pool, pages that did not fit their section's place).
+
+What can go wrong in the first run: the title freeing, splitting or protecting parts of its
+pool (it is a heap's mapping now, not a reservation); CPU steps of ours that read title
+memory through a 16 GB alias by faulting it in (they would read the section, not the heap:
+1-3 a run before); queues other than the one tiles are mapped on reading the spaces before
+the mapping lands.

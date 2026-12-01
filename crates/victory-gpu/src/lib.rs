@@ -61,6 +61,7 @@ mod inplace;
 mod port;
 mod port_cbv;
 mod rodie;
+pub mod tilepool;
 #[cfg(windows)]
 mod land;
 #[cfg(windows)]

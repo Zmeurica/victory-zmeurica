@@ -1211,6 +1211,13 @@ fn create() -> anyhow::Result<Host> {
 }
 
 impl Host {
+    /// Runs `f` with the queue submissions go to, in the order of the
+    /// queue (rodie's tile pool maps tiles there).
+    pub(crate) fn on_queue<R>(&self, f: impl FnOnce(&ID3D12CommandQueue) -> R) -> R {
+        let _order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+        f(&self.queue)
+    }
+
     /// The driver's version, as the system counts it (0: not known).
     pub(crate) fn driver(&self) -> i64 {
         let adapter = self.adapter.as_ref();
@@ -5148,6 +5155,7 @@ fn late_line(frames: f64) {
     uav_pool_line(frames);
     crate::rodie::line(frames);
     crate::rodie::lengths_line();
+    crate::tilepool::line();
     crate::host::rec::line(frames);
     crate::picked::log(frames);
     #[cfg(feature = "diagnostics")]

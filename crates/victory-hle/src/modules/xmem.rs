@@ -95,6 +95,18 @@ pub extern "system" fn XMemVirtualAlloc(
     if !base.is_null() {
         materialize_for(base as usize, size, Touch::TitleCall);
     }
+    // Rodie's tile pool (`VICTORY_RODIE_TILEPOOL=1`): the title's page pool
+    // (3,977 MB, flags 0x23, build b99f876b…) is a D3D12 heap in the PC's
+    // memory, its mapping given to the title.
+    if base.is_null()
+        && size == TILE_POOL_BYTES
+        && flags == 0x23
+        && TILE_POOL.get().is_none()
+        && let Some(at) = victory_gpu::tilepool::make_pool(size as u64)
+    {
+        let _ = TILE_POOL.set((at, size));
+        return at as *mut c_void;
+    }
     let (mut lowest, mut highest) = address_range(flags);
     // Rodie (`VICTORY_RODIE_POOL_HIGH=1`): the title's page pool (3,977 MB,
     // flags 0x23, build b99f876b…) above 1 TiB, where a D3D12 heap's mapping
@@ -423,6 +435,10 @@ struct Section {
     /// Made with `SEC_COMMIT` ([`pool_in_place`]): every page is committed
     /// from the start, and nothing is committed page by page.
     whole: bool,
+    /// Rodie's tile pool (`victory_gpu::tilepool`): where the section's page
+    /// 0 would be in the pool's heap, and the pages `lo..hi` that are there
+    /// (their bytes live in the heap, not in the section). 0: none.
+    redirect: [std::sync::atomic::AtomicUsize; 3],
 }
 
 impl Section {
@@ -443,6 +459,11 @@ impl Section {
             LazyLock::new(|| std::env::var_os("VICTORY_SECTION_WINDOW").is_none_or(|v| v != "0"));
         if !*ON || index + n > self.pages {
             return None;
+        }
+        // Pages in rodie's tile pool: their bytes are in the pool's heap.
+        let at = self.redirect[0].load(Ordering::Acquire);
+        if at != 0 && self.redirect[1].load(Ordering::Acquire) <= index && index + n <= self.redirect[2].load(Ordering::Acquire) {
+            return Some(at + index * PAGE);
         }
         let base = *self.window.get_or_init(|| {
             // SAFETY: the whole of a section we own.
@@ -918,6 +939,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
             committed: (0..pages_here.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
             // Under Wine `commit` answers for itself.
             whole: whole && !on_wine(),
+            redirect: Default::default(),
         }));
         left -= pages_here;
     }
@@ -1462,10 +1484,105 @@ pub extern "system" fn XMemMapPhysicalPages(
     mapped
 }
 
+/// The bytes of the title's page pool in build b99f876b….
+static TILE_POOL: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+const TILE_POOL_BYTES: usize = 0xf890_0000;
+
+/// Physical pages mapped into rodie's tile pool, since the start: pages,
+/// pages whose section's earlier bytes were moved into the heap, pages that
+/// did not fit their section's place in the heap (left out: the port is
+/// wrong for them).
+static TILE_POOL_PAGES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// [`XMemMapPhysicalPages`] into rodie's tile pool: the pool's memory is a
+/// D3D12 heap, so nothing is mapped; the books say which physical page each
+/// pool page is, and each section's pages there have their bytes in the
+/// heap from now on ([`Section::window`]): what was written to them before
+/// is moved there.
+fn map_into_tile_pool(base: usize, n: usize, pages: Option<Vec<usize>>) -> bool {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+    let mut physical = physical();
+    // Forget what the books had there (no host view: nothing to unmap).
+    let old: Vec<usize> = physical.views.range(base..base + n * PAGE).map(|(at, _)| *at).collect();
+    for at in old {
+        if let Some((size, slice)) = physical.views.remove(&at) {
+            shown_mut().forget(at, size, &slice);
+        }
+    }
+    let Some(pages) = pages else { return true };
+    let slices: Vec<Option<Slice>> = {
+        let table = page_table();
+        pages.iter().map(|page| table.pages.get(page).cloned()).collect()
+    };
+    for (k, slice) in slices.into_iter().enumerate() {
+        let Some(slice) = slice else {
+            tracing::warn!(page = pages[k], "XMemMapPhysicalPages: unknown page");
+            return false;
+        };
+        let at = base + k * PAGE;
+        let section = &slice.section;
+        let page0 = at - slice.index * PAGE;
+        let r = &section.redirect;
+        let fits = match r[0].load(Acquire) {
+            0 => {
+                r[1].store(slice.index, Release);
+                r[2].store(slice.index, Release);
+                r[0].store(page0, Release);
+                true
+            }
+            there => there == page0,
+        };
+        if !fits {
+            TILE_POOL_PAGES[2].fetch_add(1, Relaxed);
+            continue;
+        }
+        // Bytes written to the page before (DirectStorage, the GPU side):
+        // into the heap, then the page is the heap's.
+        let committed = section.committed[slice.index / 64].load(Acquire) >> (slice.index % 64) & 1 != 0;
+        if (committed || section.whole)
+            && let Some(&window) = section.window.get()
+            && window != 0
+        {
+            // SAFETY: a committed page of the section's view, and the heap's
+            // page the title's pool shows at `at`.
+            unsafe { std::ptr::copy_nonoverlapping((window + slice.index * PAGE) as *const u8, at as *mut u8, PAGE) };
+            TILE_POOL_PAGES[1].fetch_add(1, Relaxed);
+        }
+        if slice.index < r[1].load(Acquire) {
+            r[1].store(slice.index, Release);
+        }
+        if slice.index + 1 > r[2].load(Acquire) {
+            r[2].store(slice.index + 1, Release);
+        }
+        shown_mut().note(at, PAGE, &slice);
+        physical.views.insert(at, (PAGE, slice));
+        TILE_POOL_PAGES[0].fetch_add(1, Relaxed);
+    }
+    true
+}
+
+/// For the 10-second line: rodie's tile pool, if made.
+fn tile_pool_line() -> Option<String> {
+    let (at, bytes) = *TILE_POOL.get()?;
+    let p = TILE_POOL_PAGES.each_ref().map(|c| c.load(Ordering::Relaxed));
+    Some(format!(
+        "rodie tile pool: the title's page pool {at:#x}+{bytes:#x} a D3D12 heap; physical pages mapped into it since the start: {} ({} with earlier bytes moved in), {} that did not fit their section's place (left out)",
+        p[0], p[1], p[2]
+    ))
+}
+
 /// [`XMemMapPhysicalPages`]; `lazy`: views are mapped on the host when first
 /// touched ([`lazy_views`], [`soft_views`]).
 fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) -> *mut c_void {
     let base = address as usize;
+    if let Some(&(pool, bytes)) = TILE_POOL.get()
+        && base >= pool
+        && base + n * PAGE <= pool + bytes
+    {
+        // SAFETY: the title passes `n` page numbers, or null.
+        let pages = (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, n) }.to_vec());
+        return if map_into_tile_pool(base, n, pages) { address } else { std::ptr::null_mut() };
+    }
     // Read before any lock is taken: a fault in title memory may wait for
     // the mapping call that holds them.
     // SAFETY: the title passes `n` page numbers, or null.
@@ -2476,6 +2593,9 @@ fn soft_views() -> u8 {
                     if n % 6 == 3
                         && let Some(line) = pool_census()
                     {
+                        tracing::info!("{line}");
+                    }
+                    if let Some(line) = tile_pool_line() {
                         tracing::info!("{line}");
                     }
                 }

@@ -5958,7 +5958,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
         // As `lookup` finds a buffer: among the 256 that start below.
         let mut map = buffers();
         for (_, entry) in map.range_mut(..(end, 0)).rev().take(256) {
-            if entry.end > at && entry.shadow.as_ref().is_some_and(|s| s.place.is_some()) {
+            if entry.end > at && entry.shadow.as_ref().is_some_and(|s| s.place.is_some() && !crate::tilepool::covers(s.start)) {
                 gone.extend(entry.shadow.take());
             }
         }
@@ -6064,6 +6064,11 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // memory. Not the big ones `cards` puts in the card's memory: those
         // are read too often to stay in the PC's.
         let big = cards() && (size >= card_limits().0 || card_all());
+        // Rodie's tile pool: a title buffer in a tiled space is the space's.
+        if let Some(shadow) = tile_shadow(key.0, key.0 + len) {
+            entry.shadow = Some(shadow);
+            return entry.shadow.clone();
+        }
         // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
         // title's 32-bit graphics heap in place, big or not.
         if let Some(placed) = crate::port::place_for(key.0, len, false) {
@@ -6442,10 +6447,35 @@ pub(crate) fn by_address_on_card(start: u64) -> bool {
     BY_ADDRESS_ON_CARD.lock().unwrap_or_else(|e| e.into_inner()).contains(&start)
 }
 
+/// The tiled spaces' shadows (`crate::tilepool`): one per space, the whole
+/// space in place in its reserved buffer, made once and kept.
+static TILE_SHADOWS: Mutex<Vec<Arc<Shadow>>> = Mutex::new(Vec::new());
+
+/// The shadow of the tiled space holding `[address, end)`, with rodie's tile
+/// pool on and the range in one space.
+fn tile_shadow(address: u64, end: u64) -> Option<Arc<Shadow>> {
+    if !crate::tilepool::covers(address) {
+        return None;
+    }
+    let mut shadows = TILE_SHADOWS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = shadows.iter().find(|s| s.start <= address && end <= s.start + s.len) {
+        return Some(s.clone());
+    }
+    let (placed, base, len) = crate::tilepool::placed(address, end.saturating_sub(address).max(1))?;
+    let shadow = Arc::new(Shadow::placed(placed, base, len, true));
+    shadows.push(shadow.clone());
+    Some(shadow)
+}
+
 /// [`loose`], an ask with no length given the end of the title buffer it
 /// lies in where rodie knows it (`VICTORY_RODIE_LENGTHS=1`): what the title
 /// made, not a guess of how far a root view reads.
 fn loose_sized(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
+    // Rodie's tile pool: the title's tiled spaces are reserved buffers the
+    // card reads where the title wrote, whatever the ask.
+    if let Some(shadow) = tile_shadow(address, end) {
+        return Some(shadow);
+    }
     // (Up to 4 MiB: a longer buffer, not in place, would be a long copy.)
     if unsized_ask
         && let Some(buffer_end) = crate::rodie::buffer_end(address)
