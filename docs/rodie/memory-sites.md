@@ -472,3 +472,23 @@ there:
    into heaps opened from an address (it opens those with this same host import, and makes
    reserved resources sparse): what lobomfz/VIctory-xmem does on Linux with a patched RADV.
 2. The layer's backend rewritten for Vulkan.
+
+## vkd3d-proton on Windows (1 December)
+
+Built from source in WSL (Ubuntu 24.04; MinGW-w64 GCC 13, meson 1.3.2; vkd3d-proton master
+55a2e43, version 3.2.0, with `-Dc_args=-DPATHCCH_NONE=0` for Ubuntu's older MinGW headers;
+DXVK master c5a1e63 for `dxgi.dll`, which presents for vkd3d-proton's queues). Its
+`d3d12.dll` and `d3d12core.dll` beside a program make it the program's Direct3D 12: a D3D12
+device over Vulkan on the RX 9070 XT (DXR 1.1, shader model up to 6.8).
+
+The layer's tests on it (the DLLs beside the test program): 614 pass, 3 fail. **Every card
+tile test passes, the one D3D12 refused included**: tile mappings of a reserved buffer into a
+heap opened on a committed section and on a view of a reserved section (as xmem makes the
+pool) are taken; the card reads the scattered pages; writes go both ways; a remap holds. The
+three that fail read host descriptors' bytes as AMD's (vkd3d-proton's are its own), and one
+expects a texture in the PC's memory to be refused (vkd3d-proton makes it).
+
+So under vkd3d-proton the tile-pool port can be what it was first: the pool stays xmem's
+sections, heaps opened on views of them, the 16 GB spaces reserved buffers tile-mapped onto
+them, every CPU view of the title's left as it is. Next: the title on it (`target/vkd3d`:
+victory.exe with the three DLLs beside it).
