@@ -450,3 +450,25 @@ Also learned on the way, of use elsewhere: with Graphics Tools installed the deb
 (`VICTORY_D3D12_DEBUG=1`, diagnostics build); views of reserved buffers must stay under 4 GiB of
 offset; tile mappings into a heap the card makes in the PC's memory work, and its mapping
 takes page protection.
+
+## Vulkan can (tested on the RX 9070 XT, 1 December)
+
+`docs/rodie/vkprobe` (its own crate: `cargo run --release` there): on Windows, AMD's Vulkan
+driver (Vulkan 1.4) takes what D3D12 refused:
+
+- a view of a section (as xmem makes the title's physical pages) imported as device memory
+  (`VK_EXT_external_memory_host`, alignment 4 KiB; memory type HOST_VISIBLE | HOST_COHERENT);
+- a 16 GB sparse buffer (sparse residency, 64 KiB pages) bound over it, pages scattered and
+  one 8 GB in (`vkQueueBindSparse`);
+- the card reads the pages right; a CPU write through a second view of the section is seen
+  by the card; a card write is seen through both CPU views.
+
+So with Vulkan the title's pool can stay xmem's sections (all the CPU views the title makes
+keep working) and the 16 GB spaces be sparse buffers bound over imported views of them: the
+tile-pool port without its premise. The layer's backend is D3D12, though; the ways to get
+there:
+
+1. vkd3d-proton (D3D12 on Vulkan) under the layer, on Windows, taught to take tile mappings
+   into heaps opened from an address (it opens those with this same host import, and makes
+   reserved resources sparse): what lobomfz/VIctory-xmem does on Linux with a patched RADV.
+2. The layer's backend rewritten for Vulkan.
