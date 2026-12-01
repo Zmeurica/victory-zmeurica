@@ -100,3 +100,27 @@ not write those addresses (they are an alias of the pool's pages); it writes the
 mapping, which the write watch follows (no faulting instruction to name). Naming the
 writers needs the pool's pages guarded, or the title's code read in IDA around its
 streaming (`title+0xf2c470`) and per-frame upload paths.
+
+## The functions behind the sites, from the executable's unwind table (1 December)
+
+Without IDA: the image's exception directory (`.pdata`, one entry per function with its
+start, end and unwind data, chained parts followed to the function's first) maps every
+return address the trace logged to the function it lies in, and a scan of the code for
+`call rel32` gives each function's direct callers. Offsets for build `b99f876b…`.
+
+| What | Function | Notes |
+|---|---|---|
+| buffer sites +0x131a2ab, +0x6ebb35, +0xad0b5c, (+0xb694cf) | +0x131a270 (71 bytes), +0x6ebaa0, +0xad0ad0, +0xb69420 | the four allocators; each calls +0x4ec54f0 |
+| +0x4ec54f0 | a 5-byte jump (`e9 rel32`) to +0x6dc20 | 7 direct callers: +0x6ebb30 +0xad0b57 +0xb694ca +0x131a2a6 +0x131a2b0 +0x2478058 +0x4ec5491 |
+| +0x6dc20 (574 bytes) | **the title's buffer creation** | holds the common path +0x6dd8b every copied buffer was made through; starts `push r15; push r14; push rsi; push rdi; push rbp; push rbx; sub rsp, 0x98` (15 bytes, nothing relative: hookable) |
+| +0x5f3fcc0 | an import thunk (`jmp [rip+…]`) | the allocators' call into the platform's allocation |
+| the 16 GB tile pool's reservation (+0x1e1d03e) | +0x1e1cf60 (1,677 bytes) | called from +0x1e0a320 |
+| port 1's heap (`XMemVirtualAlloc`, +0x1e86440) | +0x1e86440 (1,200 bytes) | one caller, +0x5c5ffc1 |
+
+So all the buffers the layer copies each frame are made by one function, +0x6dc20, which
+makes it the first hook target of the dynamic-buffers port. Before replacing it, its
+contract is watched: `VICTORY_RODIE_SPY_BUFFERS=<n>` (`apps/victory/src/rodie.rs`) hooks it
+with a spy that logs its first `n` calls (the register arguments, 64 bytes at each pointer,
+what it returned and the 64 bytes there) and runs the title's own function unchanged. The
+spy passes eight arguments through (four registers, four stack slots), which covers the
+function if it takes eight or fewer.
