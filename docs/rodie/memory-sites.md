@@ -379,3 +379,24 @@ the mapping lands.
   protection (tested on the card).
 - Device removed again (an invalid call), this time while textures picked by index were made
   ready. The D3D12 debug layer was still not on the system (`d3d12SDKLayers.dll` missing).
+
+### Runs 4-8 (1 December 16:25-16:40): what removes the device, narrowed
+
+- DRED (`VICTORY_D3D12_DRED=1`, diagnostics build): breadcrumbs empty: no list was running
+  on the card when it went; the runtime refused a submission as invalid. The refused list held
+  texture uploads from staging buffers that look ordinary.
+- With the movie's planes now uploaded (1,508 noted in the first second, after the guards
+  were told the pool is to be watched), the device still goes ~30-40 s in.
+- **Not the tile mappings**: the same with `VICTORY_RODIE_TILEPOOL_NOMAP=1` (no tile mapped,
+  no reserved buffer made). The cause is in the pool-as-heap part (xmem's books and section
+  redirects, the guards on the heap's mapping, or something of the layer that still reaches
+  the pool's pages through their sections).
+- Not memory pressure: no eviction, the budgets far from their lines.
+- The D3D12 debug layer could not be had: Graphics Tools left only `d3d10sdklayers.dll`;
+  `d3d12SDKLayers.dll` from Microsoft's NuGet package (1.621.0 with its Agility runtime,
+  and 1.616.1 against Windows' own runtime, whose `D3D12SDKVersion` is 616) both refused
+  with "SDK component missing or mismatched" (0x887A002D) on this Windows build
+  (26100.9818 runtime). The files were removed from `target/release` afterwards.
+- The "POOL: the card reads a pooled texture's first level past the end of its piece" errors
+  come from a diagnostics-only check; the runs without the port were release builds, so
+  they are not yet known to be the port's.
