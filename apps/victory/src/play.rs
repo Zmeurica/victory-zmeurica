@@ -153,6 +153,8 @@ const SETTINGS: &[(&str, &str)] = &[
 /// passed over for the one with the most memory.
 const KEPT: &[&str] = &[
     "VICTORY_HOME",
+    // `warm`: each worker its own vkd3d-proton cache (warm.rs).
+    "VICTORY_WARM_VKD3D",
     "VICTORY_ADAPTER",
     "VICTORY_CONFIG",
     "VICTORY_GAME_DIR",
