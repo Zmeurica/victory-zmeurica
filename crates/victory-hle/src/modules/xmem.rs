@@ -1491,8 +1491,10 @@ const TILE_POOL_BYTES: usize = 0xf890_0000;
 /// Physical pages mapped into rodie's tile pool, since the start: pages,
 /// pages whose section's earlier bytes were moved into the heap, pages that
 /// did not fit their section's place in the heap (left out: the port is
-/// wrong for them).
-static TILE_POOL_PAGES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// wrong for them); then in the 16 GB spaces: faults made into host views
+/// (those show the sections, not the heap), bytes the GPU side read through
+/// the books (from the heap), bytes it asked of them that they did not hold.
+static TILE_POOL_PAGES: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// [`XMemMapPhysicalPages`] into rodie's tile pool: the pool's memory is a
 /// D3D12 heap, so nothing is mapped; the books say which physical page each
@@ -1566,8 +1568,8 @@ fn tile_pool_line() -> Option<String> {
     let (at, bytes) = *TILE_POOL.get()?;
     let p = TILE_POOL_PAGES.each_ref().map(|c| c.load(Ordering::Relaxed));
     Some(format!(
-        "rodie tile pool: the title's page pool {at:#x}+{bytes:#x} a D3D12 heap; physical pages mapped into it since the start: {} ({} with earlier bytes moved in), {} that did not fit their section's place (left out)",
-        p[0], p[1], p[2]
+        "rodie tile pool: the title's page pool {at:#x}+{bytes:#x} a D3D12 heap; physical pages mapped into it since the start: {} ({} with earlier bytes moved in), {} that did not fit their section's place (left out); in the 16 GB spaces since the start: {} faults made into host views (they show the sections, not the heap), {} MB read by the GPU side through the books (from the heap), {} MB asked of the books that they did not hold (read elsewhere)",
+        p[0], p[1], p[2], p[3], p[4] >> 20, p[5] >> 20
     ))
 }
 
@@ -2832,6 +2834,16 @@ fn place(physical: &mut Physical, base: usize, len: usize, slice: Slice, lazy: O
 /// (A view whose section has no view of ours, [`Section::window`], is made
 /// a mapping of the host's and answered as the second.)
 fn soft_read(at: usize, to: *mut u8, len: usize) -> (bool, usize) {
+    let in_space = TILE_POOL.get().is_some() && (0x1_0000_0000..0x9_0000_0000).contains(&at);
+    let r = soft_read_inner(at, to, len);
+    if in_space {
+        TILE_POOL_PAGES[if r.0 { 4 } else { 5 }].fetch_add(r.1 as u64, Ordering::Relaxed);
+    }
+    r
+}
+
+/// [`soft_read`]'s work.
+fn soft_read_inner(at: usize, to: *mut u8, len: usize) -> (bool, usize) {
     if len == 0 || !maybe_lazy(at, len) {
         return (false, len);
     }
@@ -2941,6 +2953,9 @@ fn materialize(at: usize, len: usize) -> bool {
 
 /// [`materialize`]; `touch`: what asks, for the counts.
 fn materialize_for(at: usize, len: usize, touch: Touch) -> bool {
+    if TILE_POOL.get().is_some() && (0x1_0000_0000..0x9_0000_0000).contains(&at) && maybe_lazy(at, len.max(1)) {
+        TILE_POOL_PAGES[3].fetch_add(1, Ordering::Relaxed);
+    }
     if !maybe_lazy(at, len.max(1)) {
         return false;
     }
