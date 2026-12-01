@@ -414,3 +414,15 @@ buffer (asks over several parts get one shadow of all of them, 1 GiB at most).
 
 Also said, earlier, and not what removed the device: two transition barriers whose "before"
 state (COPY_SOURCE) was not the resource's (RENDER_TARGET); to be checked without the port.
+
+### Run of 1 December 16:51 (64 MiB shadows, debug layer on)
+
+- The movie: its planes uploaded (~1,800 a second) and read through the books from the heap
+  (86 GB over the run), and still green; the loading screen black. The bytes the title writes
+  for them are not in the heap: a guess to check, the title maps pool pages at another
+  address too for a moment (the census looked once a minute), where xmem shows the section,
+  not the heap. Counted now (xmem's 10-second line, and said the first times).
+- The device went again for a raw view, now at an offset of ~8.4 GB into a space's reserved
+  buffer (FirstElement 2,111,592,088, NumElements 5,888): every limit it names is met, and it
+  is refused all the same. So the reserved buffers are now of 4 GiB each (four to a 16 GB
+  space); a tile range crossing from one to the next is cut there.

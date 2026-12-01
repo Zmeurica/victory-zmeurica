@@ -26,9 +26,11 @@ pub fn on() -> bool {
 
 const PAGE: u64 = 64 << 10;
 
-/// The GPU address spaces of the title's tiled memory: 16 GB each, from
-/// 0x100000000 to 0x900000000.
-const SPACE: u64 = 16 << 30;
+/// The parts of the title's tiled memory each with a reserved buffer of its
+/// own: 4 GiB (a raw view at an offset past 4 GiB of one buffer of a 16 GB
+/// space was refused and removed the device), from 0x100000000 to
+/// 0x900000000 (the title's two 16 GB spaces).
+const SPACE: u64 = 4 << 30;
 const SPACES: std::ops::Range<u64> = 0x1_0000_0000..0x9_0000_0000;
 
 /// The pool's heap and the buffer over it whose mapping the title has.
@@ -143,10 +145,10 @@ fn space(base: u64) -> Option<(ID3D12Resource, u64)> {
         return None;
     }
     let buffer = buffer?;
-    crate::host::name(&buffer, || format!("rodie tile pool: the title's space {base:#x}+16 GB"));
+    crate::host::name(&buffer, || format!("rodie tile pool: the title's tiled memory {base:#x}+4 GiB"));
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    tracing::info!(base = format_args!("{base:#x}"), gpu = format_args!("{gpu:#x}"), "rodie tile pool: a 16 GB space of the title's is a reserved buffer");
+    tracing::info!(base = format_args!("{base:#x}"), gpu = format_args!("{gpu:#x}"), "rodie tile pool: 4 GiB of the title's tiled memory are a reserved buffer");
     spaces.push(Space { base, buffer: buffer.clone(), gpu });
     Some((buffer, gpu))
 }
@@ -184,8 +186,9 @@ pub(crate) fn placed(start: u64, len: u64) -> Option<(crate::inplace::Placed, u6
 }
 
 /// The title's `CopyPageMappings` ranges at `destination`, as (kind, first
-/// pool page, pages), made tile mappings on `queue`. False if the
-/// destination is not in a space (the caller maps as before).
+/// pool page, pages), made tile mappings on `queue`, cut where they cross
+/// from one part's reserved buffer to the next. False if the destination is
+/// not in a space (the caller maps as before).
 pub(crate) fn map(queue: &ID3D12CommandQueue, destination: u64, ranges: &[(u32, u32, u32)]) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     // `VICTORY_RODIE_TILEPOOL_NOMAP=1`: the pool a heap, no tile mapped (to
@@ -194,69 +197,44 @@ pub(crate) fn map(queue: &ID3D12CommandQueue, destination: u64, ranges: &[(u32, 
     if *NOMAP.get_or_init(|| std::env::var_os("VICTORY_RODIE_TILEPOOL_NOMAP").is_some_and(|v| v == "1")) {
         return true;
     }
-    let Some(base) = space_of(destination) else {
+    if space_of(destination).is_none() {
         STATS[3].fetch_add(1, Relaxed);
         return false;
-    };
-    let Some((buffer, _)) = space(base) else { return false };
+    }
     let Some(pool) = POOL.get() else { return false };
     let pool_pages = (pool.bytes / PAGE) as u32;
-    let mut tile = ((destination - base) / PAGE) as u32;
+    let mut at = destination;
     for &(kind, start, count) in ranges {
-        let (flags, offset, n) = match kind {
-            0 if start.checked_add(count).is_some_and(|e| e <= pool_pages) => (D3D12_TILE_RANGE_FLAG_NONE, start, count),
+        let (flags, mut offset) = match kind {
+            0 if start.checked_add(count).is_some_and(|e| e <= pool_pages) => (D3D12_TILE_RANGE_FLAG_NONE, start),
             // One pool page, `count` times.
-            1 if start < pool_pages => (D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE, start, count),
-            2 => (D3D12_TILE_RANGE_FLAG_NULL, 0, count),
+            1 if start < pool_pages => (D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE, start),
+            2 => (D3D12_TILE_RANGE_FLAG_NULL, 0),
             _ => {
-                tile += count;
+                at += u64::from(count) * PAGE;
                 continue;
             }
         };
-        if u64::from(tile) + u64::from(count) > SPACE / PAGE {
-            break;
+        let mut left = count;
+        while left > 0 {
+            let Some(base) = space_of(at) else { return true };
+            let Some((buffer, _)) = space(base) else { return false };
+            let tile = ((at - base) / PAGE) as u32;
+            let n = left.min((SPACE / PAGE) as u32 - tile);
+            let coordinate = D3D12_TILED_RESOURCE_COORDINATE { X: tile, Y: 0, Z: 0, Subresource: 0 };
+            let size = D3D12_TILE_REGION_SIZE { NumTiles: n, UseBox: false.into(), Width: n, Height: 1, Depth: 1 };
+            // SAFETY: live objects; one region, one range of `n` tiles.
+            unsafe {
+                queue.UpdateTileMappings(&buffer, 1, Some(&coordinate), Some(&size), &pool.heap, 1, Some(&flags), Some(&offset), Some(&n), D3D12_TILE_MAPPING_FLAG_NONE);
+            }
+            STATS[0].fetch_add(1, Relaxed);
+            STATS[if kind == 2 { 2 } else { 1 }].fetch_add(u64::from(n), Relaxed);
+            if kind == 0 {
+                offset += n;
+            }
+            left -= n;
+            at += u64::from(n) * PAGE;
         }
-        if count == 0 {
-            continue;
-        }
-        let coordinate = D3D12_TILED_RESOURCE_COORDINATE { X: tile, Y: 0, Z: 0, Subresource: 0 };
-        let size = D3D12_TILE_REGION_SIZE { NumTiles: count, UseBox: false.into(), Width: count, Height: 1, Depth: 1 };
-        // SAFETY: live objects; one region, one range of `n` tiles.
-        unsafe {
-            queue.UpdateTileMappings(
-                &buffer,
-                1,
-                Some(&coordinate),
-                Some(&size),
-                &pool.heap,
-                1,
-                Some(&flags),
-                Some(&offset),
-                Some(&n),
-                D3D12_TILE_MAPPING_FLAG_NONE,
-            );
-        }
-        // Which call removed the device, if one did (said once).
-        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if let Some(host) = crate::host::host()
-            // SAFETY: a plain query of the live device.
-            && let Err(e) = unsafe { host.device.GetDeviceRemovedReason() }
-            && !SAID.swap(true, Relaxed)
-        {
-            tracing::error!(
-                destination = format_args!("{destination:#x}"),
-                tile,
-                kind,
-                start,
-                count,
-                pool_pages,
-                error = %e,
-                "rodie tile pool: the device was removed at this tile mapping (or before it)"
-            );
-        }
-        STATS[0].fetch_add(1, Relaxed);
-        STATS[if kind == 2 { 2 } else { 1 }].fetch_add(u64::from(count), Relaxed);
-        tile += count;
     }
     true
 }

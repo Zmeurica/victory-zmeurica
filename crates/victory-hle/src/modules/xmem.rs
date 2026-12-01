@@ -1494,7 +1494,7 @@ const TILE_POOL_BYTES: usize = 0xf890_0000;
 /// wrong for them); then in the 16 GB spaces: faults made into host views
 /// (those show the sections, not the heap), bytes the GPU side read through
 /// the books (from the heap), bytes it asked of them that they did not hold.
-static TILE_POOL_PAGES: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static TILE_POOL_PAGES: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// [`XMemMapPhysicalPages`] into rodie's tile pool: the pool's memory is a
 /// D3D12 heap, so nothing is mapped; the books say which physical page each
@@ -1568,8 +1568,8 @@ fn tile_pool_line() -> Option<String> {
     let (at, bytes) = *TILE_POOL.get()?;
     let p = TILE_POOL_PAGES.each_ref().map(|c| c.load(Ordering::Relaxed));
     Some(format!(
-        "rodie tile pool: the title's page pool {at:#x}+{bytes:#x} a D3D12 heap; physical pages mapped into it since the start: {} ({} with earlier bytes moved in), {} that did not fit their section's place (left out); in the 16 GB spaces since the start: {} faults made into host views (they show the sections, not the heap), {} MB read by the GPU side through the books (from the heap), {} MB asked of the books that they did not hold (read elsewhere)",
-        p[0], p[1], p[2], p[3], p[4] >> 20, p[5] >> 20
+        "rodie tile pool: the title's page pool {at:#x}+{bytes:#x} a D3D12 heap; physical pages mapped into it since the start: {} ({} with earlier bytes moved in), {} that did not fit their section's place (left out); in the 16 GB spaces since the start: {} faults made into host views (they show the sections, not the heap), {} MB read by the GPU side through the books (from the heap), {} MB asked of the books that they did not hold (read elsewhere); pool pages the title mapped elsewhere too: {}",
+        p[0], p[1], p[2], p[3], p[4] >> 20, p[5] >> 20, p[6]
     ))
 }
 
@@ -1616,6 +1616,28 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
         let table = page_table();
         pages.iter().map(|page| table.pages.get(page).cloned()).collect()
     };
+    // Rodie's tile pool: pages of the pool's (their bytes in its heap)
+    // mapped by the title somewhere else too: this view shows the section,
+    // not the heap.
+    if TILE_POOL.get().is_some() {
+        let elsewhere = slices
+            .iter()
+            .flatten()
+            .filter(|s| {
+                let r = &s.section.redirect;
+                r[0].load(Ordering::Acquire) != 0
+                    && r[1].load(Ordering::Acquire) <= s.index
+                    && s.index < r[2].load(Ordering::Acquire)
+            })
+            .count();
+        if elsewhere > 0 {
+            TILE_POOL_PAGES[6].fetch_add(elsewhere as u64, Ordering::Relaxed);
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::warn!(at = format_args!("{base:#x}"), n, elsewhere, "rodie tile pool: the title maps pages of its pool elsewhere too (that view shows the section, not the heap)");
+            }
+        }
+    }
     let mut i = 0;
     while i < n {
         let Some(first) = slices[i].clone() else {
