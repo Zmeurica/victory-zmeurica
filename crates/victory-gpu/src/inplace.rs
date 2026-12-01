@@ -2295,4 +2295,113 @@ pub(crate) mod tests {
             whole.Unmap(0, None);
         }
     }
+
+    /// The tile-pool port's calls as `crate::tilepool::map` makes them, one
+    /// kind at a time on a fresh device each: a run of pages, one page
+    /// repeated (`REUSE_SINGLE_TILE`), tiles unmapped (`NULL`), and the
+    /// whole as in one batch; which of them the card refuses.
+    #[test]
+    fn card_tilepool_map_calls_one_kind_at_a_time() {
+        if std::env::var_os("VICTORY_TEST_CARD").is_none_or(|v| v != "1") {
+            return;
+        }
+        const K: u64 = 64 << 10;
+        const PAGES: u64 = 64;
+        // (flags, heap offset, tiles) of one range, starting at tile 3.
+        let kinds: [(&str, D3D12_TILE_RANGE_FLAGS, u32, u32); 4] = [
+            ("a run of 5 pages", D3D12_TILE_RANGE_FLAG_NONE, 10, 5),
+            ("one page 7 times (REUSE_SINGLE_TILE)", D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE, 20, 7),
+            ("4 tiles unmapped (NULL)", D3D12_TILE_RANGE_FLAG_NULL, 0, 4),
+            ("NULL with a heap offset past the heap", D3D12_TILE_RANGE_FLAG_NULL, 0, 4),
+        ];
+        for (how, flags, offset, n) in kinds {
+            let device = card().expect("a hardware D3D12 device");
+            // SAFETY: objects made here.
+            unsafe {
+                let props = D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_CUSTOM,
+                    CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                    MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                    ..Default::default()
+                };
+                let desc = D3D12_HEAP_DESC { SizeInBytes: PAGES * K, Properties: props, Alignment: 0, Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS };
+                let mut heap: Option<ID3D12Heap> = None;
+                device.CreateHeap(&desc, &mut heap).unwrap();
+                let heap = heap.unwrap();
+                let rig = Rig::new(&device).unwrap();
+                let mut reserved: Option<ID3D12Resource> = None;
+                device
+                    .CreateReservedResource(&buffer_desc(16 << 30, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_RESOURCE_STATE_COMMON, None, &mut reserved)
+                    .unwrap();
+                let reserved = reserved.unwrap();
+                let coordinate = D3D12_TILED_RESOURCE_COORDINATE { X: 3, Y: 0, Z: 0, Subresource: 0 };
+                let size = D3D12_TILE_REGION_SIZE { NumTiles: n, UseBox: false.into(), Width: n, Height: 1, Depth: 1 };
+                let offset = if how.contains("past") { 1 << 20 } else { offset };
+                rig.queue.UpdateTileMappings(&reserved, 1, Some(&coordinate), Some(&size), &heap, 1, Some(&flags), Some(&offset), Some(&n), D3D12_TILE_MAPPING_FLAG_NONE);
+                // A submission behind it, as in the game.
+                let mut rig = rig;
+                let fetched = rig.fetch(&reserved, 3 * K, K as usize).map(|_| ());
+                eprintln!("{how}: {}", match (rig.device.GetDeviceRemovedReason(), fetched) {
+                    (Ok(()), Ok(())) => "taken".to_owned(),
+                    (Err(e), _) => format!("DEVICE REMOVED: {e}"),
+                    (_, Err(e)) => format!("the read after it failed: {e}"),
+                });
+            }
+        }
+    }
+
+    /// Can the layer see the title's CPU writes into the pool when the pool
+    /// is a D3D12 heap's mapping? What memory the mapping is (`VirtualQuery`),
+    /// and whether its pages take a protection (the guards' way: a page made
+    /// read-only faults at the title's first write) and give it back.
+    #[test]
+    fn card_heap_mapping_takes_page_protection() {
+        if std::env::var_os("VICTORY_TEST_CARD").is_none_or(|v| v != "1") {
+            return;
+        }
+        const K: usize = 64 << 10;
+        let device = card().expect("a hardware D3D12 device");
+        // SAFETY: objects made here.
+        unsafe {
+            let props = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            };
+            let desc = D3D12_HEAP_DESC { SizeInBytes: (16 * K) as u64, Properties: props, Alignment: 0, Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS };
+            let mut heap: Option<ID3D12Heap> = None;
+            device.CreateHeap(&desc, &mut heap).unwrap();
+            let heap = heap.unwrap();
+            let mut whole: Option<ID3D12Resource> = None;
+            device.CreatePlacedResource(&heap, 0, &buffer_desc((16 * K) as u64, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COMMON, None, &mut whole).unwrap();
+            let whole = whole.unwrap();
+            let mut data = std::ptr::null_mut();
+            whole.Map(0, None, Some(&mut data)).unwrap();
+            let at = data as usize;
+            let mut info: mem::MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            mem::VirtualQuery(at as *const _, &mut info, size_of_val(&info));
+            eprintln!(
+                "heap mapping {at:#x}: type {:#x} (private 0x20000, mapped 0x40000, image 0x1000000), protection {:#x}, allocation base {:#x}, region {:#x}",
+                info.Type, info.Protect, info.AllocationBase as usize, info.RegionSize
+            );
+            let mut old = 0u32;
+            let ok = mem::VirtualProtect((at + 2 * K) as *const _, K, mem::PAGE_READONLY, &mut old);
+            eprintln!("VirtualProtect read-only on one page: {} (was {old:#x}) {}", ok != 0, if ok == 0 { std::io::Error::last_os_error().to_string() } else { String::new() });
+            if ok != 0 {
+                let mut q: mem::MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+                mem::VirtualQuery((at + 2 * K) as *const _, &mut q, size_of_val(&q));
+                eprintln!("  the page now: protection {:#x}", q.Protect);
+                let back = mem::VirtualProtect((at + 2 * K) as *const _, K, old, &mut old);
+                eprintln!("  given back: {}", back != 0);
+            }
+            // Write watch is set at allocation only: not for this memory.
+            let mut addresses = vec![std::ptr::null_mut(); 16];
+            let mut count = 16usize;
+            let mut gran = 0u32;
+            let watched = windows_sys::Win32::System::Memory::GetWriteWatch(0, at as *const _, 16 * K, addresses.as_mut_ptr(), &mut count, &mut gran);
+            eprintln!("GetWriteWatch on it: {}", if watched == 0 { "answers" } else { "refused (not watched memory)" });
+            whole.Unmap(0, None);
+        }
+    }
 }

@@ -346,3 +346,22 @@ pool (it is a heap's mapping now, not a reservation); CPU steps of ours that rea
 memory through a 16 GB alias by faulting it in (they would read the section, not the heap:
 1-3 a run before); queues other than the one tiles are mapped on reading the spaces before
 the mapping lands.
+
+### First run of the tile-pool port (1 December 17:06): broken
+
+- The pool became the heap (at 0x260bfc90000), all 63,632 pages mapped into it, none out of
+  place; 4,604 tile ranges mapped (4,169 tiles, 435 unmapped).
+- **0 asks of title memory served by a space's reserved buffer**: the draws never reached
+  `shadow::loose_sized` / the buffer entries for the 16 GB spaces; they find title memory
+  there another way, still to be named.
+- The intro movie **green**, the loading screen **black** with shapes only: the movie gate saw
+  0 plane uploads (a run without the port: 1,406 in its first seconds). Bytes the title's
+  CPU writes into the pool do not reach what the card shows.
+- Then **device removed** (`DXGI_ERROR_INVALID_CALL`) after a submission of one list.
+- Ruled out on the card since (`card_tilepool_map_calls_one_kind_at_a_time`,
+  `card_heap_mapping_takes_page_protection`): every kind of tile mapping the port makes is
+  taken (a run, one page repeated, NULL tiles, NULL with an offset past the heap); the heap's
+  mapping is private memory that takes page protection and gives it back (the guards' way of
+  seeing the title's writes can work there; write watch cannot, it is not watched memory).
+- To name the invalid call: the D3D12 debug layer, which this system lacks (the Windows
+  optional feature "Graphics Tools").
