@@ -502,3 +502,15 @@ watchdog ended it: the submitting thread was in AMD's Vulkan driver (`amdvlk64.d
 time, making pipelines, whose cache vkd3d-proton had empty on a first run. `victory warm`, run
 from `target/vkd3d`, makes the 93,677 pipelines the title ever made into vkd3d-proton's and
 the driver's caches before the next run.
+
+### What stalls the title on vkd3d-proton (2 December, vkd3d-proton built with debug info)
+
+The loading screen's stall, named with `x86_64-w64-mingw32-addr2line` on the stall watch's
+`d3d12core.dll` frames (image base 0x1cad90000): a list-translating thread of ours waits at
+`vkd3d_try_allocate_device_memory` (memory.c:1063), on `memory_info->budget_lock`, the lock of
+vkd3d-proton's ReBAR budget; the texture lock it holds stops the other list threads. On this
+card vkd3d-proton puts every UPLOAD heap in ReBAR memory ("HVV usage is allowed, using
+DEVICE_LOCAL | HOST_COHERENT for UPLOAD"), so every upload allocation of the layer's goes
+through that lock. Next: `VKD3D_CONFIG=no_upload_hvv` (UPLOAD heaps in the PC's memory, as on
+Windows' own Direct3D 12). Also: the warm's pipelines are not taken by a run (the driver
+compiles in play), the same with the profile warmed (Series X) and vkd3d-proton's own cache off.
