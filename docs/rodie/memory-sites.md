@@ -124,3 +124,32 @@ with a spy that logs its first `n` calls (the register arguments, 64 bytes at ea
 what it returned and the 64 bytes there) and runs the title's own function unchanged. The
 spy passes eight arguments through (four registers, four stack slots), which covers the
 function if it takes eight or fewer.
+
+### What the spy saw (run of 1 December 11:48, `VICTORY_RODIE_SPY_BUFFERS=200`)
+
+The hook installed and the title ran through it unchanged. The 200 calls watched all came
+in the first 5 seconds (85 MB of buffers), and the contract they show is:
+
+- `rcx`: the buffer object. `+0x00` its class's table (three classes seen); `+0x08` what it
+  describes, `count: u32, stride: u16, kind: u16`; `+0x10` flags, bit 2 set once it is
+  made; after the call `+0x18` its GPU address and `+0x38` its CPU address.
+- `rdx`: the initial contents, `{ pointer, bytes }` (`bytes = count * stride` every time it
+  is given; zero when the buffer starts empty, 115 of the 200).
+- `r8`: the alignment (the stride, 198 of 200).
+- `r9b`: one flag (the rest of `r9` is whatever was there).
+- Returns `al` = 1 (made).
+
+Where the memory goes: GPU addresses 0x948a00000-0x9666xxxxx, handed out in order (a bump
+pool of the title's own: each next buffer starts where the last ended, aligned). The CPU
+address is the same, except for small buffers of kinds `0x0004` and `0x0104`, whose CPU
+copy lies at 0x1d2dxxxx, in port 1's 32-bit heap (already in place).
+
+By kind: `0x0088` 46 buffers 63 MB (one of 45 MB, one of 5.4 MB of 36-byte records),
+`0x0008` 50 buffers 18.8 MB (3.3 MB given contents, 2.5 MB rings of 16-byte records), the
+rest small (constants, index and vertex lists of a few KB).
+
+So the buffers copied every frame are made once, at the start, and rewritten afterwards:
+the port does not have to replace their making, only learn of it. Next: the spy's buffers
+joined with the trace's per-frame copies (`VICTORY_RODIE_TRACE=1`, by address), to name
+the kinds that are rewritten each frame, then the port gives those kinds memory the card
+reads in place, as port 1 does for its heap.
