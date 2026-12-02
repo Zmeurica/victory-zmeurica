@@ -653,6 +653,10 @@ pub(crate) struct State {
     /// The longest copy this list made of each table: its address in the
     /// title's heap -> slots, first dynamic slot, the hash of its records.
     fresh_longest: std::collections::HashMap<u64, (u32, u32, u64), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// The readers' lists of fresh tables given back, kept for the next
+    /// ones: one was allocated for nearly every table of a frame, 11,000 of
+    /// them (1.7 % of the recording threads' time, profile of the porch).
+    ready_pool: Vec<Vec<ReadyReader>>,
     /// For `crate::host::slot_stats`: the dynamic slots held, where the list
     /// is (0: not submitted yet, 1: submitted, 2: sent to the card), and
     /// when it took its first.
@@ -690,12 +694,25 @@ impl State {
             crate::descriptor::release_dynamic(heap, id, first, n);
         }
         self.slots_back();
-        self.fresh_tables.clear();
+        self.clear_fresh_tables();
         self.fresh_longest.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
         self.tables_gone = true;
+    }
+
+    /// Forgets the tables made afresh in this list, keeping their readers'
+    /// lists ([`State::ready_pool`]).
+    fn clear_fresh_tables(&mut self) {
+        const KEPT: usize = 32_768;
+        for (_, table) in self.fresh_tables.drain() {
+            let mut ready = table.ready;
+            if ready.capacity() != 0 && self.ready_pool.len() < KEPT {
+                ready.clear();
+                self.ready_pool.push(ready);
+            }
+        }
     }
 
     /// For `crate::host::slot_stats`: a list at `stage` took `n` dynamic
@@ -1646,7 +1663,7 @@ impl State {
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
-        self.fresh_tables.clear();
+        self.clear_fresh_tables();
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
         self.tables_gone = false;
@@ -5305,7 +5322,8 @@ impl State {
                 && longest > n
                 && records_hash(table, longest) == hashed
             {
-                self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new(), told: 0 });
+                let ready = self.ready_pool.pop().unwrap_or_default();
+                self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready, told: 0 });
                 if let Some(title) = title_first {
                     for k in (0..n).filter(|&k| n <= 64 || group.entry(k).is_some()) {
                         host.slot_tabled(title + k);
@@ -5371,7 +5389,8 @@ impl State {
                 made.push((slot, u32::MAX));
                 continue;
             };
-            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new(), told: FreshTable::told_by(reader.plan) });
+            let ready = self.ready_pool.pop().unwrap_or_default();
+            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready, told: FreshTable::told_by(reader.plan) });
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, host.id(), first, n));
             Self::slots_taken(&mut self.slots_since, &mut self.slots_held, self.slots_stage, n);

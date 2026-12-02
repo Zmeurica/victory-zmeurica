@@ -1543,6 +1543,52 @@ impl Drop for Held {
 static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// Changed under [`TARGETS_AT`]'s lock whenever a texture goes into it or
+/// out of it: what a thread found there of a placed texture (that it has no
+/// alias) holds while this is as it was.
+#[cfg(windows)]
+static TARGETS_CHANGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
+const NO_ALIAS_SEEN: usize = 1024;
+
+#[cfg(windows)]
+thread_local! {
+    /// Placed textures this thread found without an alias, and the
+    /// [`TARGETS_CHANGED`] they were found at. Every shader view of a
+    /// placed texture asked [`TARGETS_AT`] under its lock, from six
+    /// recording threads (`alias_of` 1.2 % of their time, profile of the
+    /// porch); a placed texture is never freed, so its address names it.
+    static NO_ALIAS: std::cell::RefCell<(u64, Vec<usize>)> = const { std::cell::RefCell::new((u64::MAX, Vec::new())) };
+}
+
+#[cfg(windows)]
+fn no_alias_slot(this: This) -> usize {
+    ((this as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 48) as usize % NO_ALIAS_SEEN
+}
+
+#[cfg(windows)]
+fn no_alias_known(this: This, changed: u64) -> bool {
+    NO_ALIAS.with(|seen| {
+        let seen = seen.borrow();
+        seen.0 == changed && seen.1.get(no_alias_slot(this)) == Some(&(this as usize))
+    })
+}
+
+#[cfg(windows)]
+fn no_alias_found(this: This, changed: u64) {
+    NO_ALIAS.with(|seen| {
+        let mut seen = seen.borrow_mut();
+        if seen.0 != changed || seen.1.is_empty() {
+            seen.0 = changed;
+            seen.1.clear();
+            seen.1.resize(NO_ALIAS_SEEN, 0);
+        }
+        let slot = no_alias_slot(this);
+        seen.1[slot] = this as usize;
+    });
+}
+
 /// For `this`, a texture made for a view the title placed in memory
 /// ([`texture_at`]): the title texture the host writes that lies in the
 /// same memory, if there is one of the same size, levels and layers with
@@ -1608,9 +1654,18 @@ fn alias_with<R>(this: This, found: impl FnOnce(This) -> R) -> Option<R> {
     if !r.host.placed.load(Relaxed) || !fills(&r.desc) || !one(&r.desc) {
         return None;
     }
+    let changed = TARGETS_CHANGED.load(std::sync::atomic::Ordering::Acquire);
+    if no_alias_known(this, changed) {
+        return None;
+    }
     // Under the table's lock: a texture leaves it before it is freed.
     let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-    let other = *targets.get(&(r.data() as u64))? as This;
+    let Some(&other) = targets.get(&(r.data() as u64)) else {
+        drop(targets);
+        no_alias_found(this, changed);
+        return None;
+    };
+    let other = other as This;
     let o = resource(other);
     const DEPTH: u32 = 0x2;
     let same = one(&o.desc)
@@ -3950,10 +4005,9 @@ fn hand_out_resource(
         crate::texback::replaced(resource.data() as usize);
         if !fills(&desc) {
             TARGET_TEXTURES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            TARGETS_AT
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(resource.data() as u64, at);
+            let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+            targets.insert(resource.data() as u64, at);
+            TARGETS_CHANGED.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         }
         if !lazy() {
             let _ = hosted(at as This, true);
@@ -3983,6 +4037,7 @@ impl Drop for Resource {
                 let at = self.data() as u64;
                 if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
                     targets.remove(&at);
+                    TARGETS_CHANGED.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 }
             }
         }
@@ -4194,6 +4249,54 @@ pub(crate) extern "system" fn create_at_address(
 static PLACED_TEXTURES: std::sync::RwLock<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
     std::sync::RwLock::new(std::collections::BTreeMap::new());
 
+/// What each thread found in [`PLACED_TEXTURES`] lately, by a hash of the
+/// address and description (a texture there is never taken out of it, so
+/// what was found stays true). The map's readers' lock is one word every
+/// recording thread changes at each placed view of each draw: the line it
+/// lies on went from core to core (`placed_texture` still 5 % of the
+/// recording threads' time under the readers' lock, profile of the porch).
+#[cfg(all(windows, not(feature = "diagnostics")))]
+const PLACED_SEEN: usize = 2048;
+
+#[cfg(all(windows, not(feature = "diagnostics")))]
+type PlacedSeen = Box<[(u64, [u32; 14], usize); PLACED_SEEN]>;
+
+#[cfg(all(windows, not(feature = "diagnostics")))]
+thread_local! {
+    static SEEN_PLACED: std::cell::RefCell<Option<PlacedSeen>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(windows, not(feature = "diagnostics")))]
+fn placed_slot(address: u64, desc: &[u32; 14]) -> usize {
+    let mut h = address.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    for (i, w) in desc.iter().enumerate() {
+        h = (h ^ u64::from(*w) << (i % 2 * 32)).wrapping_mul(0xff51_afd7_ed55_8ccd);
+    }
+    (h >> 40) as usize % PLACED_SEEN
+}
+
+#[cfg(all(windows, not(feature = "diagnostics")))]
+fn placed_seen(address: u64, desc: &[u32; 14]) -> Option<usize> {
+    let slot = placed_slot(address, desc);
+    SEEN_PLACED.with(|seen| {
+        let seen = seen.borrow();
+        let (a, d, r) = seen.as_ref()?[slot];
+        (r != 0 && a == address && d == *desc).then_some(r)
+    })
+}
+
+#[cfg(all(windows, not(feature = "diagnostics")))]
+fn placed_saw(address: u64, desc: &[u32; 14], resource: usize) {
+    let slot = placed_slot(address, desc);
+    SEEN_PLACED.with(|seen| {
+        let mut seen = seen.borrow_mut();
+        let seen = seen.get_or_insert_with(|| {
+            vec![(0u64, [0u32; 14], 0usize); PLACED_SEEN].into_boxed_slice().try_into().unwrap_or_else(|_| unreachable!())
+        });
+        seen[slot] = (address, *desc, resource);
+    });
+}
+
 /// The placed textures asked for with filler words set, as asked
 /// (address and description): for [`PLACED_TWINS`]. Diagnostics builds
 /// only: nothing outside `copystat` (itself diagnostics-only) consumes
@@ -4315,7 +4418,12 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     // map was waited for at every placed view of every draw (system time of
     // `placed_texture` 5 % of the recording threads', profile of 2 December).
     #[cfg(not(feature = "diagnostics"))]
+    if let Some(r) = placed_seen(address, desc) {
+        return Some(r as This);
+    }
+    #[cfg(not(feature = "diagnostics"))]
     if let Some(&r) = PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner()).get(&(address, *desc)) {
+        placed_saw(address, desc, r);
         return Some(r as This);
     }
     let mut map = PLACED_TEXTURES.write().unwrap_or_else(|e| e.into_inner());

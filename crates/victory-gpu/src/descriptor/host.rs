@@ -82,6 +82,142 @@ impl Slots {
     }
 }
 
+/// Which dynamic slots are taken, a bit for each (under the heap's lock).
+///
+/// A run of free slots is looked for a word at a time: the search went
+/// through the slots one by one before, over every slot lists not yet reset
+/// still hold (up to 180,000 of 262,144 in the world), under the lock all
+/// six recording threads take for each table: 3.7 % of their time (profile
+/// of the porch, 2 December).
+struct Taken {
+    words: Vec<u64>,
+    len: usize,
+}
+
+impl Taken {
+    fn new(len: usize) -> Self {
+        Taken { words: vec![0; len.div_ceil(64)], len }
+    }
+
+    fn get(&self, at: usize) -> Option<bool> {
+        (at < self.len).then(|| self.words[at / 64] >> (at % 64) & 1 != 0)
+    }
+
+    /// The bits of `[at, at + n)` within one word: `(word, mask)`.
+    fn spans(start: usize, end: usize) -> impl Iterator<Item = (usize, u64)> {
+        let mut at = start;
+        std::iter::from_fn(move || {
+            if at >= end {
+                return None;
+            }
+            let word = at / 64;
+            let low = at % 64;
+            let high = (end - word * 64).min(64);
+            let mask = if high - low == 64 { u64::MAX } else { ((1u64 << (high - low)) - 1) << low };
+            at = word * 64 + high;
+            Some((word, mask))
+        })
+    }
+
+    /// How many of `[start, end)` are taken.
+    fn count(&self, start: usize, end: usize) -> u32 {
+        let end = end.min(self.len);
+        Self::spans(start, end).map(|(w, mask)| (self.words[w] & mask).count_ones()).sum()
+    }
+
+    fn set(&mut self, start: usize, end: usize, taken: bool) {
+        let end = end.min(self.len);
+        for (w, mask) in Self::spans(start, end) {
+            if taken {
+                self.words[w] |= mask;
+            } else {
+                self.words[w] &= !mask;
+            }
+        }
+    }
+
+    /// The first slot of the first run of `n` free slots that lies inside
+    /// `[start, end)`.
+    fn run(&self, start: usize, end: usize, n: usize) -> Option<usize> {
+        let end = end.min(self.len);
+        let mut at = start;
+        let mut first = start;
+        while at < end {
+            let word = at / 64;
+            let shift = at % 64;
+            let left = (64 - shift).min(end - at);
+            let bits = self.words[word] >> shift;
+            // Free slots from `at` on, within this word.
+            let free = (bits.trailing_zeros() as usize).min(left);
+            at += free;
+            if at - first >= n {
+                return Some(first);
+            }
+            if free == left {
+                continue;
+            }
+            // Taken ones from `at` on, within this word.
+            let taken = ((!bits >> free).trailing_zeros() as usize).min(left - free);
+            at += taken;
+            first = at;
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod taken_tests {
+    use super::Taken;
+
+    /// The search as it was, a slot at a time.
+    fn slow(taken: &[bool], start: usize, end: usize, n: usize) -> Option<usize> {
+        let mut run = 0;
+        for at in start..end.min(taken.len()) {
+            run = if taken[at] { 0 } else { run + 1 };
+            if run == n {
+                return Some(at + 1 - n);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn runs_found_a_word_at_a_time_are_those_found_a_slot_at_a_time() {
+        let len = 1000;
+        let mut seed = 0x1234_5678_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..400 {
+            let mut taken = Taken::new(len);
+            let mut plain = vec![false; len];
+            // Runs taken and given back, of all lengths.
+            for _ in 0..(round % 40) {
+                let a = (next() % len as u64) as usize;
+                let b = (a + (next() % 200) as usize).min(len);
+                let on = next() % 3 != 0;
+                taken.set(a, b, on);
+                plain[a..b].fill(on);
+            }
+            for at in 0..len {
+                assert_eq!(taken.get(at), Some(plain[at]));
+            }
+            assert_eq!(taken.get(len), None);
+            for _ in 0..50 {
+                let start = (next() % len as u64) as usize;
+                let end = (start + (next() % (len as u64 + 50)) as usize).min(len + 10);
+                let n = 1 + (next() % 150) as usize;
+                assert_eq!(taken.run(start, end, n), slow(&plain, start, end, n), "{start} {end} {n}");
+                let count = plain[start..end.min(len)].iter().filter(|t| **t).count() as u32;
+                assert_eq!(taken.count(start, end), count);
+            }
+        }
+    }
+}
+
 /// The record each slot of a heap was last made from, and a lock for every
 /// few hundredth of the slots: whoever makes a slot holds its lock, and no
 /// other.
@@ -175,7 +311,7 @@ pub(crate) struct HostHeap {
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
-    next: Mutex<(u32, Vec<bool>)>,
+    next: Mutex<(u32, Taken)>,
     /// How many dynamic slots are free (changed under `next`'s lock): with
     /// fewer than a table needs, the search is not made. Once the world
     /// had taken them all, every later table of the frame searched every
@@ -2122,7 +2258,7 @@ pub(crate) fn slot_story(slot: u32) -> String {
         let mut text = if index < host.count {
             format!("title slot {index}, made from {}", host.describe_slot(index).unwrap_or_default())
         } else {
-            let taken = host.next.lock().unwrap_or_else(|e| e.into_inner()).1.get((index - host.count) as usize).copied();
+            let taken = host.next.lock().unwrap_or_else(|e| e.into_inner()).1.get((index - host.count) as usize);
             format!("dynamic slot {} (taken {taken:?})", index - host.count)
         };
         if twin {
@@ -2495,7 +2631,7 @@ impl HostHeap {
             waiting: Mutex::default(),
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
-            next: Mutex::new((0, vec![false; extra as usize])),
+            next: Mutex::new((0, Taken::new(extra as usize))),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
@@ -2684,22 +2820,12 @@ impl HostHeap {
         let cursor = *next as usize;
         let end = self.dynamic as usize;
         let second_end = cursor.saturating_add(n.saturating_sub(1)).min(end);
-        let starts = (cursor..end).chain(0..second_end);
-        let mut run = 0;
-        let mut found = None;
-        let mut last = usize::MAX;
-        for at in starts.take(if enough { usize::MAX } else { 0 }) {
-            // A run cannot wrap past the end.
-            if at != last.wrapping_add(1) {
-                run = 0;
-            }
-            last = at;
-            run = if taken[at] { 0 } else { run + 1 };
-            if run == n {
-                found = Some(at + 1 - n);
-                break;
-            }
-        }
+        // A run cannot wrap past the end.
+        let found = if enough {
+            taken.run(cursor, end, n).or_else(|| taken.run(0, second_end, n))
+        } else {
+            None
+        };
         let Some(first) = found else {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
@@ -2718,7 +2844,7 @@ impl HostHeap {
         };
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
-        taken[first..first + n].fill(true);
+        taken.set(first, first + n, true);
         let free = self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed).saturating_sub(n as u32);
         DYNAMIC_LOW[0].fetch_min(free, std::sync::atomic::Ordering::Relaxed);
         DYNAMIC_LOW[1].store(self.dynamic, std::sync::atomic::Ordering::Relaxed);
@@ -4022,11 +4148,12 @@ impl HostHeap {
         };
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let end = (at + n).min(self.dynamic) as usize;
-        if let Some(slots) = guard.1.get_mut(at as usize..end) {
-            let given = slots.iter().filter(|taken| **taken).count() as u32;
+        if at as usize <= end {
+            let taken = &mut guard.1;
+            let given = taken.count(at as usize, end);
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-            slots.fill(false);
+            taken.set(at as usize, end, false);
         }
     }
 
