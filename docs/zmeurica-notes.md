@@ -504,3 +504,23 @@ Measured, release, Series S, RT on, medians by draw band, against the run of 00:
 What is left on the submitting thread (porch, 01:46): 9.8 ms write watch, 16.5 ms refreshes
 (15,037 a frame, 14,113 known to copy nothing), 6.2 copies and fills, 4.1 copies in the card's
 memory, 2.8 heaps' records and sweep; and 5.2 ms waiting for the list threads.
+
+### Refresh flushes on the submitting thread, buffer answers per copy, two foxhound ports (2 December)
+
+- 02:03 UTC, `VICTORY_REFRESH_HERE` + `VICTORY_FOUND_PER_COPY` (d2cb3aaa): kitchen 54.35 ms, porch
+  68.45 ms (preparing 46.95 -> 52.15): doing the flushes on the submitting thread was slower;
+  `VICTORY_REFRESH_HERE` is off unless `1` since (21a18f40).
+- 12:22 UTC, `VICTORY_FOUND_PER_COPY` on, plus from foxhound (00cf9baa) `VICTORY_LOCK_TRIM` and the
+  refreshes ahead of a write sifted on the calling thread: kitchen **50.5 ms** (preparing 37.85),
+  porch **60.5 ms** (preparing 41.2). Against the morning's 58.6 / 70.0 ms: +16 % fps in both.
+  On the porch the submitting thread worked 49.6 ms a frame (was 59.3), refreshes 14.1 ms (16.5),
+  write watch 9.0 ms; the list threads 336 ms a frame on six (was 378), and the submitting thread
+  waited 7.8 ms for lists not translated yet; the card idle behind us 21.5 ms (28.8).
+
+Other repositories looked at the same day: VIctory-RDNA (XaviFortes) has ports 6 and 7 and table
+sharing, but its sources are far from ours (watch.rs ~4,700 lines apart), its numbers are from a
+24-thread CPU, and its default launcher runs frame generation; not used. VIctory-xmem (lobomfz)
+reaches ~44 fps (Series X, 1080p, ray tracing off, Ryzen 9 5950X) on Linux with a patched RADV that
+maps title memory straight into the card: no copies, refreshes or write watch; not possible with
+the closed Windows driver (the Windows equivalent is a Vulkan backend with
+VK_EXT_external_memory_host, docs/rodie/vkprobe).
