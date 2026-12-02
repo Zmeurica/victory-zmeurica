@@ -10090,8 +10090,13 @@ fn wide_refresh() -> bool {
 /// work on all threads: 34 flushes a frame, each woke the kept threads and
 /// waited for the last of them, on a processor every core of which was busy,
 /// while the kept threads stood idle 94.7 % of the time.
+///
+/// Off unless `1`: on the porch it made the submitting thread slower
+/// (preparing 46.95 -> 52.15 ms, frame 67.0 -> 68.45 ms; run of 2 December
+/// 02:03 UTC), the kitchen unchanged.
 fn refresh_here() -> bool {
-    crate::toggled!("VICTORY_REFRESH_HERE")
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_HERE").is_some_and(|v| v == "1"))
 }
 
 /// The bytes of refreshes that may copy something above which a flush still
