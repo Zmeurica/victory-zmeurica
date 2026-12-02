@@ -514,3 +514,13 @@ DEVICE_LOCAL | HOST_COHERENT for UPLOAD"), so every upload allocation of the lay
 through that lock. Next: `VKD3D_CONFIG=no_upload_hvv` (UPLOAD heaps in the PC's memory, as on
 Windows' own Direct3D 12). Also: the warm's pipelines are not taken by a run (the driver
 compiles in play), the same with the profile warmed (Series X) and vkd3d-proton's own cache off.
+
+### The title plays on vkd3d-proton (2 December 00:03)
+
+With `VKD3D_CONFIG=no_upload_hvv` (UPLOAD heaps in the PC's memory) and
+`VKD3D_SHADER_CACHE_PATH=0`, Series X profile: past the loading screen, into the house, played
+until closed, no crash. Speed so far: 118-155 ms a frame in the house (6,800-10,400 draws), the
+submitting thread 51-63 ms of it, copies 19-24 ms (31-38 MB); spikes of 400-500 ms (pipelines
+still made in play: the warm's are not taken). No baseline yet of Windows' own Direct3D 12 on the
+Series X profile to compare with; and the tile-pool port, what vkd3d-proton is for, not built on
+it yet.
