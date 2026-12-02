@@ -1278,7 +1278,7 @@ pub fn title_page_pool() -> Option<(u64, u64)> {
 /// met runs after the remap, where the console runs it before when it was
 /// sent first (fxceless/victory-fork #1131).
 extern "system" fn copy_page_mappings(
-    _: This,
+    this: This,
     count: u32,
     batches: *const PageBatch,
     pool: u64,
@@ -1327,7 +1327,11 @@ extern "system" fn copy_page_mappings(
         // SAFETY: each batch holds `count` ranges.
         let ranges = unsafe { std::slice::from_raw_parts(b.ranges, b.count as usize) };
         let len: u64 = ranges.iter().map(|r| u64::from(r.count) * PAGE).sum();
-        crate::host::land_before_remap(b.destination, len);
+        // (Not where rodie's tile pool serves the memory: the card's writes
+        // there go straight into the pool's pages, nothing to land.)
+        if !crate::tilepool::covers(b.destination) {
+            crate::host::land_before_remap(b.destination, len);
+        }
     }
     let mut ok = true;
     let many = crate::resource::many_page_mapper();
@@ -1387,8 +1391,13 @@ extern "system" fn copy_page_mappings(
             let r: Vec<(u32, u32, u32)> = ranges.iter().map(|r| (r.kind, r.start, r.count)).collect();
             binds.extend(crate::tilepool::plan(b.destination, &r).into_iter().flatten());
         }
-        before_sync();
-        host.on_queue(|queue| crate::tilepool::apply(queue, &binds));
+        // In the line, in their place among the queue's submissions: no
+        // drain of the line for each (thousands while the world loads).
+        if line_on() {
+            behind::tiles(this, binds);
+        } else {
+            host.on_queue(|queue| crate::tilepool::apply(queue, &binds));
+        }
     }
     if !ok {
         static ONCE: std::sync::Once = std::sync::Once::new();

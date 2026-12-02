@@ -224,7 +224,10 @@ pub(crate) fn plan(destination: u64, ranges: &[(u32, u32, u32)]) -> Option<Vec<B
         return Some(Vec::new());
     }
     if space_of(destination).is_none() {
-        STATS[3].fetch_add(1, Relaxed);
+        // Where they go (26,523 batches in the run of 2 December 00:20).
+        if STATS[3].fetch_add(1, Relaxed) < 6 {
+            tracing::info!(destination = format_args!("{destination:#x}"), ranges = ranges.len(), "rodie tile pool: a page batch outside the spaces (mapped as before)");
+        }
         return None;
     }
     let (pool_at, pool_bytes) = pool_range()?;

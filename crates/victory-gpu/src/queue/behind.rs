@@ -472,6 +472,9 @@ enum Job {
     /// A signal of the queue's.
     Signal(usize, u64),
     /// A frame is shown: the base texture (and optional overlay plane) and the states their lists leave them in.
+    /// Tile mappings of rodie's tile pool, made on the host's queue in their
+    /// place among the queue's submissions (`crate::tilepool`).
+    Tiles(Vec<crate::tilepool::Bind>),
     Present(
         Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
         Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
@@ -604,7 +607,7 @@ impl Work for Job {
                     return Err(next);
                 }
             }
-            Job::Joined(..) | Job::Present(..) | Job::Lists(..) => return Err(next),
+            Job::Joined(..) | Job::Present(..) | Job::Lists(..) | Job::Tiles(..) => return Err(next),
         }
         let taken = std::mem::replace(self, Job::Wait(0, 0));
         let (queue, mut lists, mut order, mut parts, mut signals) = match taken {
@@ -637,6 +640,7 @@ impl Work for Job {
             Job::Joined(..) => "the line: submissions joined",
             Job::Present(..) => "the line: a present",
             Job::Signal(..) => "the line: a signal",
+            Job::Tiles(..) => "the line: tile mappings",
             _ => "the line: a wait that is met",
         });
         if forced {
@@ -680,6 +684,11 @@ impl Work for Job {
                     if !crate::host::late_signal(fence, value) {
                         crate::fence::set(fence as This, value);
                     }
+                }
+            }
+            Job::Tiles(binds) => {
+                if let Some(host) = crate::host::host() {
+                    host.on_queue(|queue| crate::tilepool::apply(queue, &binds));
                 }
             }
             Job::Signal(fence, value) => {
@@ -934,6 +943,17 @@ pub(super) fn signal(this: This, fence: This, value: u64) {
             crate::fence::set(fence as This, value);
         }
     });
+}
+
+/// Rodie's tile mappings for queue `this` (its `CopyPageMappings`): in the
+/// line behind what the queue has there, made by our thread in their place
+/// among its submissions. Draining the line for every one of them (thousands
+/// while the world loads) left frames of up to 3.7 s (run of 2 December
+/// 00:20).
+pub(crate) fn tiles(this: This, binds: Vec<crate::tilepool::Bind>) {
+    if !binds.is_empty() {
+        LANE.push_behind(this as usize, true, Job::Tiles(binds), || {});
+    }
 }
 
 /// Queue `this` waits for `fence`: nothing if it has nothing in the line and
