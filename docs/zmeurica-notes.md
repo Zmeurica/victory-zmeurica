@@ -524,3 +524,14 @@ reaches ~44 fps (Series X, 1080p, ray tracing off, Ryzen 9 5950X) on Linux with 
 maps title memory straight into the card: no copies, refreshes or write watch; not possible with
 the closed Windows driver (the Windows equivalent is a Vulkan backend with
 VK_EXT_external_memory_host, docs/rodie/vkprobe).
+
+### KeptSlot tried and reverted; how much runs differ (2 December, 12:36 and 12:43 UTC)
+
+The view heap's slots holding their resource as one atomic pointer (8455c32f, reverted in
+6fb20a65): two runs, kitchen 54.8 / 53.2 ms, porch 65.75 / 61.8 ms, list threads 6.23 / 5.97 us a
+call, against one run without it at 50.5 / 60.5 ms and 5.76 us. No gain shown.
+
+The same build twice differed by ~4 ms on the porch, and the submitting thread's refreshes moved
+by ~2.7 ms between runs although nothing on that path changed: a change worth 1-2 % cannot be
+judged from one run each way. Such changes go behind `crate::toggled!` switches and are compared
+inside one run of a diagnostics build with `VICTORY_AB` (the switch flipped by phase, same scene).
