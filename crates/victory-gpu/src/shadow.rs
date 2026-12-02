@@ -5848,9 +5848,32 @@ static BUFFERS: std::sync::RwLock<BTreeMap<(u64, usize), Entry>> = std::sync::Rw
 
 fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entry>> {
     let map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
-    // What threads remember of it ([`FOUND`]) is of before.
-    BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
+    // What threads remember of it ([`FOUND`]) is of before, unless only
+    // buffers or copies came (`VICTORY_FOUND_ON_GONE=0`: every change, as
+    // before). A buffer registered or given its first copy makes no answer
+    // given wrong: answers are copies, and a copy given stays one of the
+    // title's bytes. Bumped at every write, the count changed thousands of
+    // times a frame (the title makes buffers all the time) and the threads'
+    // memory of answers was empty: `shadow::lookup` 6 % of the recording
+    // threads' time on the porch (profile of 2 December).
+    if !found_on_gone() {
+        BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
+    }
     map
+}
+
+/// `VICTORY_FOUND_ON_GONE` (on unless `0`): what threads remember of
+/// [`BUFFERS`] is forgotten only when a buffer goes or a copy is taken out.
+fn found_on_gone() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FOUND_ON_GONE").is_none_or(|v| v != "0"))
+}
+
+/// An answer threads may remember is no more ([`found_on_gone`]).
+fn answers_gone() {
+    if found_on_gone() {
+        BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 /// How often [`BUFFERS`] was taken to be changed.
@@ -5923,7 +5946,10 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    buffers().remove(&(start, resource));
+    let mut map = buffers();
+    if map.remove(&(start, resource)).is_some() {
+        answers_gone();
+    }
 }
 
 /// The title buffer holding `address`, as (start, length), without making
@@ -5961,6 +5987,9 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
             if entry.end > at && entry.shadow.as_ref().is_some_and(|s| s.place.is_some() && !crate::tilepool::covers(s.start)) {
                 gone.extend(entry.shadow.take());
             }
+        }
+        if !gone.is_empty() {
+            answers_gone();
         }
     }
     let n = gone.len() as u64;
