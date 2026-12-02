@@ -3375,7 +3375,9 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
             return;
         }
     }
-    {
+    // No block of the range read-only by our hand: nothing to count or open,
+    // and the guards' lock is not taken ([`lock_trim`]).
+    if !(lock_trim() && !PROTECTED.any(at / BLOCK, end.div_ceil(BLOCK))) {
         let mut g = guards();
         let guarded = g.protected.range(at / BLOCK..end.div_ceil(BLOCK)).count() as u64;
         if pages {
@@ -3387,6 +3389,26 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     }
     // A placed texture there changed with no descriptor written.
     crate::descriptor::host::page_written(at, len);
+}
+
+/// Whether [`title_memory_written`] leaves the guards' lock alone for a range
+/// with no block set in [`PROTECTED`] (`VICTORY_LOCK_TRIM`, on; `=0` takes
+/// it every time, as before). DirectStorage's workers call it for every
+/// request they write, and each took the lock the faults and the refreshes
+/// wait on, mostly to find nothing guarded there.
+///
+/// The same answer either way: every block in the guards' `protected` set
+/// has its bit in [`PROTECTED`] (set with it under the lock, cleared with or
+/// after it where a block is opened), so a range with no bit holds no
+/// guarded block, and with none nothing is counted or opened. A block being
+/// guarded at the same moment is guarded with its bytes as they are then:
+/// the refresh that follows a guard copies what it reports, as when this
+/// call passes between that guard's taking of the lock. Ported from
+/// foxhound (readmet3xt-lab/foxhound 618da3c, after procotos-art's RFC #413
+/// patch 09, MIT-0).
+fn lock_trim() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LOCK_TRIM").is_none_or(|v| v != "0"))
 }
 
 /// The runtime mapped a view of the physical bytes `[offset, offset + len)`

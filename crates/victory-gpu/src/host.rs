@@ -10674,11 +10674,17 @@ impl Batch {
         }
         let started = std::time::Instant::now();
         let before = PREPARING[0].load(Ordering::Relaxed);
+        // Those known to copy nothing are left out first, on this thread,
+        // with one take of the journal for 256 of them, not one take per copy
+        // on the helpers (after foxhound ffba3b7, readmet3xt-lab/foxhound).
+        let mut due = due;
+        let skipped = filter_nothing_new(&mut due);
+        if skipped > 0 {
+            FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
+        }
         crate::shadow::wide_each(due.len(), move |i| {
             let (shadow, from, to) = &due[i];
-            if !shadow.nothing_new(*from, *to - *from) {
-                Self::update(shadow, *from, *to);
-            }
+            Self::update(shadow, *from, *to);
         });
         // The time counted is the time it took, not the threads' sum.
         let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
