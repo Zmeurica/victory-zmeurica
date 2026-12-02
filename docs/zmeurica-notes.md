@@ -448,3 +448,10 @@ named with the PDB):
 
 Biggest lever: the descriptor tables, made anew every frame for a scene that hardly changes.
 A table whose records are the same as last frame's could keep its slots and be reused.
+
+### The two fixes from the porch profile, measured (2 December 01:00, release, Series S, RT on)
+
+The buffer map's remembered answers kept until a buffer goes (`VICTORY_FOUND_ON_GONE`) and the
+placed-texture map under a readers' lock, against the run of 00:38 (same build otherwise):
+kitchen 61.3 -> 58.6 ms (prep 45.7 -> 44.3), porch 71.2 -> 69.9 ms (prep 47.5 -> 48.3), medians
+of 9-13 seconds. A small gain at most, inside what two runs differ by.
