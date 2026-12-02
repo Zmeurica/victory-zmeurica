@@ -462,3 +462,45 @@ of 9-13 seconds. A small gain at most, inside what two runs differ by.
 98 copied as before; the player found it so slow at once that the run was stopped in the loading
 (frames of 318 ms at 10,600 draws while shaders were translated again for it). Stays off, as
 Whiplash measured (~30 ms slower in the city).
+
+## Second porch profile and what came of it (2 December, 01:30-01:52 UTC)
+
+Diagnostics build (`target/diag`), `VICTORY_PROFILE` 30 s windows, `target/prof2/p90.txt`
+(kitchen) and `p120.txt` (porch). The frame is the submitting thread's: the title waits for it at
+the present (~20 ms a frame), it worked ~58 ms of a ~68 ms porch frame and stood ~8 ms waiting
+for lists not translated yet. The card was idle ~30 ms a frame behind it.
+
+The submitting thread on the porch, share of its samples:
+- 10.7 % `let_go_idle` -> `slot_evict` (`VICTORY_SLOT_EVICT=1`, the card over its line): the look
+  over the view heap's two million slots, a lock each and SipHash, ~100 ms once a second. Fixed
+  (e4ef04c0): the look in parts on the kept threads, `AddressHash`. "Heaps' records and what is
+  swept" 5.6 -> 2.8-3.7 ms a frame.
+- 12.8 % `GetWriteWatch` (`ask_rest`, `ask_run`): the kernel resetting the pages the title wrote.
+- 8.1 % waiting in `shadow::wide` for the kept threads (refreshes, textures, fills); the eight
+  `victory-wide-*` threads themselves were idle 94.7 % of the time.
+- 12.5 % idle in `Lane::serve` (lists not translated yet).
+- 1.3 % the guards' lock (`guards`, watch.rs:2285). The 15-24 ms a frame "waited for the guards'
+  lock" are summed over all threads; it is held ~4 ms a frame.
+
+The six list threads (`victory-list-*`): ~87 % busy, 378-396 ms of translation a frame on six
+threads. `shadow::lookup` 8.8 %, `keep_ref` 5 % (cold slot lines), `make_twinned` 4.5 %,
+`memory::ready` 3.4 % (its mutex), the dynamic slots' lock 0.8 %, D3D12/driver ~24 %. The
+placed-texture write lock (2.2 %) is a diagnostics-build effect: release builds read first and
+remember per thread (4606fe71).
+
+Tried and dropped: `VICTORY_ASK_FIRST=1` with `VICTORY_WAIT_SPIN=300` made the submitting
+thread slower (write watch 9.4 -> 12.3 ms, refreshes 16.5 -> 19.1 ms, worked 58.4 -> 67.8 ms a
+frame). Both stay off.
+
+Measured, release, Series S, RT on, medians by draw band, against the run of 00:59 UTC:
+
+| run | kitchen | porch |
+|---|---|---|
+| 00:59 (before) | 58.6 ms | 70.0 ms |
+| 01:22, list-thread fixes (4606fe71) | 57.3 (3 s) | 68.25 |
+| 01:39, + slot eviction fix, `ASK_FIRST` + `WAIT_SPIN` | 57.6 | 67.7 |
+| 01:46, both fixes, no switches | 54.65 | 67.0 |
+
+What is left on the submitting thread (porch, 01:46): 9.8 ms write watch, 16.5 ms refreshes
+(15,037 a frame, 14,113 known to copy nothing), 6.2 copies and fills, 4.1 copies in the card's
+memory, 2.8 heaps' records and sweep; and 5.2 ms waiting for the list threads.
