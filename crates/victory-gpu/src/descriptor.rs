@@ -1735,7 +1735,8 @@ pub(crate) fn evictable_slots(
     frame: u64,
     cutoff: u64,
 ) -> (std::collections::HashMap<usize, Vec<(usize, u32, bool)>>, u64, u64, Vec<usize>) {
-    let set: std::collections::HashSet<usize> = raws.keys().copied().collect();
+    let set: std::sync::Arc<std::collections::HashSet<usize, std::hash::BuildHasherDefault<crate::host::AddressHash>>> =
+        std::sync::Arc::new(raws.keys().copied().collect());
     let mut by_texture: std::collections::HashMap<usize, Vec<(usize, u32, bool)>> = std::collections::HashMap::new();
     let mut blocked = std::collections::HashSet::new();
     // Blocked for another reason than being picked by index.

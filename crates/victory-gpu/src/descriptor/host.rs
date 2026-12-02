@@ -3702,29 +3702,57 @@ impl HostHeap {
     /// ([`seen_since`]): a texture a draw reads through a table every frame
     /// never asks for its host copy again, so its last use says nothing of
     /// that.
+    ///
+    /// The slots are looked at in parts on the kept threads
+    /// (`crate::shadow::wide_each`): one by one on the submitting thread,
+    /// with a lock each and the standard library's hash, the two million
+    /// of a view heap took ~100 ms at every sweep while the card was over
+    /// its line, a frame held up each second (profile of the porch, 2
+    /// December: 10.7 % of the submitting thread).
     pub(crate) fn slots_showing(
         &self,
-        raws: &std::collections::HashSet<usize>,
+        raws: &std::sync::Arc<std::collections::HashSet<usize, std::hash::BuildHasherDefault<crate::host::AddressHash>>>,
         frame: u64,
         cutoff: u64,
     ) -> Vec<(u32, usize, bool, bool, bool)> {
-        self.kept
+        const PART: usize = 1 << 16;
+        let n = self.kept.len();
+        let parts = n.div_ceil(PART);
+        let found: std::sync::Arc<Vec<Mutex<Vec<(u32, usize)>>>> =
+            std::sync::Arc::new((0..parts).map(|_| Mutex::new(Vec::new())).collect());
+        {
+            let (found, raws) = (found.clone(), raws.clone());
+            let this = std::ptr::from_ref(self) as usize;
+            crate::shadow::wide_each(parts, move |p| {
+                // SAFETY: `wide_each` returns once every part is done, and
+                // the heap outlives this call.
+                let this = unsafe { &*(this as *const HostHeap) };
+                let mut mine = Vec::new();
+                for (i, slot) in this.kept.iter().enumerate().take(((p + 1) * PART).min(n)).skip(p * PART) {
+                    // (A lock to a slot: see `kept`.)
+                    let raw = {
+                        let r = slot.lock().unwrap_or_else(|e| e.into_inner());
+                        match r.as_ref() {
+                            Some(r) => windows::core::Interface::as_raw(r) as usize,
+                            None => continue,
+                        }
+                    };
+                    if raws.contains(&raw) {
+                        mine.push((i as u32, raw));
+                    }
+                }
+                *found[p].lock().unwrap_or_else(|e| e.into_inner()) = mine;
+            });
+        }
+        found
             .iter()
-            .enumerate()
-            .filter_map(|(i, slot)| {
-                // (A lock to a slot: see `kept`.)
-                let raw = {
-                    let r = slot.lock().unwrap_or_else(|e| e.into_inner());
-                    windows::core::Interface::as_raw(r.as_ref()?) as usize
-                };
-                raws.contains(&raw).then(|| {
-                    let i = i as u32;
-                    let title = i < self.count && !self.sampler;
-                    let ok = title && self.tabled_lately(i, frame);
-                    // The fifth: a title slot shaders pick by index (no
-                    // table showed it lately).
-                    (i, raw, ok, seen_since(self.tabled_stamp(i), cutoff, frame), title && !ok)
-                })
+            .flat_map(|part| std::mem::take(&mut *part.lock().unwrap_or_else(|e| e.into_inner())))
+            .map(|(i, raw)| {
+                let title = i < self.count && !self.sampler;
+                let ok = title && self.tabled_lately(i, frame);
+                // The fifth: a title slot shaders pick by index (no
+                // table showed it lately).
+                (i, raw, ok, seen_since(self.tabled_stamp(i), cutoff, frame), title && !ok)
             })
             .collect()
     }
