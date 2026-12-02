@@ -497,6 +497,29 @@ fn ram_idle_for(avail_phys: Option<u64>, keep: bool) -> u64 {
     }
 }
 
+/// A DXGI factory of Windows' own (`System32\dxgi.dll`, by its full path),
+/// whichever DXGI the process loaded under that name (DXVK's beside
+/// vkd3d-proton): for the memory questions, whose answers DXVK's DXGI does
+/// not have for another API's memory.
+fn system_dxgi_factory() -> Option<IDXGIFactory4> {
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows::core::{HSTRING, Interface, s};
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_owned());
+    let path = format!("{root}\\System32\\dxgi.dll");
+    // SAFETY: Windows' own library, loaded by its full path, kept for the run.
+    let module = unsafe { LoadLibraryW(&HSTRING::from(path)) }.ok()?;
+    // SAFETY: a plain lookup of an export of that library.
+    let create = unsafe { GetProcAddress(module, s!("CreateDXGIFactory2")) }?;
+    type Create = unsafe extern "system" fn(u32, *const windows::core::GUID, *mut *mut std::ffi::c_void) -> windows::core::HRESULT;
+    // SAFETY: the export's own signature.
+    let create: Create = unsafe { std::mem::transmute(create) };
+    let mut out = std::ptr::null_mut();
+    // SAFETY: the interface's id and a place for it.
+    unsafe { create(0, &IDXGIFactory4::IID, &mut out) }.ok().ok()?;
+    // SAFETY: a factory of that interface, given to us.
+    Some(unsafe { IDXGIFactory4::from_raw(out) })
+}
+
 /// The card's budget as the layer weighs it: the highest the system said in
 /// the last [`budget_hold_ms`], a lower one only once it has held that long.
 ///
@@ -1200,9 +1223,19 @@ fn create() -> anyhow::Result<Host> {
             })
             .context("CreateDescriptorHeap(DSV)")?;
         let dsv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
-        let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
-            .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
-            .ok();
+        // Asked of Windows' own DXGI first: under vkd3d-proton the DXGI loaded
+        // is DXVK's, which does not see vkd3d-proton's memory (it said 0 MB of
+        // the card's in use with 4.9 GB of texture copies on it, run of 2
+        // December 00:26), and the layer let nothing go until the PC's
+        // memory ran out. Windows counts a process's memory whatever API made it.
+        let luid = device.GetAdapterLuid();
+        let adapter = system_dxgi_factory()
+            .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(luid).ok())
+            .or_else(|| {
+                CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                    .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(luid))
+                    .ok()
+            });
         tracing::info!("host D3D12 device ready");
         crate::upload::reserve_early();
         Ok(Host {
