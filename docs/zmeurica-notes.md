@@ -428,3 +428,23 @@ The large fix is to keep title memory on the card and copy back only pages the C
   drawing for ~30 s, then ends itself on purpose at title+0x23cf683, `mov dword [0],
   0x4d8bd421` (its fatal path, a watchdog). `stalls.log` (47844e12) now records every
   thread's stack after 8 s without a frame; not caught yet (two clean runs at 3200).
+
+## Profile of the porch (2 December, diagnostics build, Series S, RT on, ~8,400 draws, ~75-80 ms)
+
+`VICTORY_PROFILE`, two 30 s windows on the porch (`target/prof/p150.txt`, `p180.txt`, frames
+named with the PDB):
+
+- The process is CPU-bound as a whole: its threads used ~250 s of CPU in 30 s, ~8 cores busy all
+  the time on an 8-core Ryzen 7 5800XT. No single thread is the limit any more: the submitting
+  thread is 23 % of its samples waiting for work, the list-translating threads ~half of theirs.
+- The six list-translating threads take ~49 % of all CPU (~20 s each of 30). Half of theirs is one
+  call: `State::bind` → `State::tables` (draw.rs:2391), the descriptor tables of each draw
+  (8,653 tables, 72,452 slots made a frame; 7,368 found already made in the list); inside it
+  `readable` (16.7 %), `make_listed` (14.4 %), the dynamic slots.
+- The submitting thread: write-watch askings (`ask_rest`, `ask_run`) ~13 % of it, waits for the
+  helper threads of wide refreshes ~10 %.
+- A title thread spends ~20 % of its time in our audio: `XApuEnqueueCommand` decoding Opus
+  (17.6 %) and the DSP convolver (4.2 %), inline.
+
+Biggest lever: the descriptor tables, made anew every frame for a scene that hardly changes.
+A table whose records are the same as last frame's could keep its slots and be reused.
