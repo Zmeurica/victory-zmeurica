@@ -455,3 +455,10 @@ The buffer map's remembered answers kept until a buffer goes (`VICTORY_FOUND_ON_
 placed-texture map under a readers' lock, against the run of 00:38 (same build otherwise):
 kitchen 61.3 -> 58.6 ms (prep 45.7 -> 44.3), porch 71.2 -> 69.9 ms (prep 47.5 -> 48.3), medians
 of 9-13 seconds. A small gain at most, inside what two runs differ by.
+
+### Port 5 tried again (2 December 01:04): much worse
+
+`VICTORY_PORT_CBV=1`: 1,499 tables' constant buffers a frame read in place (553 KB not copied),
+98 copied as before; the player found it so slow at once that the run was stopped in the loading
+(frames of 318 ms at 10,600 draws while shaders were translated again for it). Stays off, as
+Whiplash measured (~30 ms slower in the city).
