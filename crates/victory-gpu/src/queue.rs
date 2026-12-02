@@ -1372,21 +1372,23 @@ extern "system" fn copy_page_mappings(
     // everything the title sent before (the books above stay for the GPU
     // side's reads of textures there).
     #[cfg(windows)]
-    if crate::tilepool::is_pool(pool)
+    if crate::tilepool::is_pool(pool, u64::from(pool_pages) * PAGE)
         && let Some(host) = crate::host::host()
     {
-        before_sync();
-        host.on_queue(|queue| {
-            for b in batches.into_iter().flatten() {
-                if b.ranges.is_null() {
-                    continue;
-                }
-                // SAFETY: each batch holds `count` ranges.
-                let ranges = unsafe { std::slice::from_raw_parts(b.ranges, b.count as usize) };
-                let r: Vec<(u32, u32, u32)> = ranges.iter().map(|r| (r.kind, r.start, r.count)).collect();
-                crate::tilepool::map(queue, b.destination, &r);
+        // Planned first: where each pool page is comes from the runtime's
+        // books, whose lock is not to be taken under the queue's.
+        let mut binds = Vec::new();
+        for b in batches.into_iter().flatten() {
+            if b.ranges.is_null() {
+                continue;
             }
-        });
+            // SAFETY: each batch holds `count` ranges.
+            let ranges = unsafe { std::slice::from_raw_parts(b.ranges, b.count as usize) };
+            let r: Vec<(u32, u32, u32)> = ranges.iter().map(|r| (r.kind, r.start, r.count)).collect();
+            binds.extend(crate::tilepool::plan(b.destination, &r).into_iter().flatten());
+        }
+        before_sync();
+        host.on_queue(|queue| crate::tilepool::apply(queue, &binds));
     }
     if !ok {
         static ONCE: std::sync::Once = std::sync::Once::new();

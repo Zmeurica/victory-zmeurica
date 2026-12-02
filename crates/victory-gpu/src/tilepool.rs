@@ -18,10 +18,18 @@ use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-/// `VICTORY_RODIE_TILEPOOL=1`.
+/// `VICTORY_RODIE_TILEPOOL`: 0 off; 1 the pool one D3D12 heap of ours (the
+/// title's second CPU view of the pool breaks it: shelved); 2 the pool left
+/// xmem's sections, each opened as a heap (on vkd3d-proton: Windows' own
+/// Direct3D 12 refuses tile mappings into such heaps).
+pub fn mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| std::env::var("VICTORY_RODIE_TILEPOOL").ok().and_then(|v| v.trim().parse().ok()).filter(|&m| m <= 2).unwrap_or(0))
+}
+
+/// Mode 1: the pool is a heap of ours.
 pub fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_RODIE_TILEPOOL").is_ok_and(|v| v.trim() == "1"))
+    mode() == 1
 }
 
 const PAGE: u64 = 64 << 10;
@@ -113,14 +121,19 @@ pub(crate) fn in_pool(at: usize) -> bool {
     POOL.get().is_some_and(|p| (p.at..p.at + p.bytes).contains(&(at as u64)))
 }
 
-/// Whether the tile pool is made and `pool` is it.
-pub(crate) fn is_pool(pool: u64) -> bool {
-    POOL.get().is_some_and(|p| p.at == pool)
+/// Whether `pool` (of `bytes`), given to `CopyPageMappings`, is the tile
+/// pool: the heap of mode 1, or in mode 2 the first pool the title gives.
+pub(crate) fn is_pool(pool: u64, bytes: u64) -> bool {
+    match mode() {
+        1 => POOL.get().is_some_and(|p| p.at == pool),
+        2 => SOURCE.get().is_some() && *POOL2.get_or_init(|| (pool, bytes)) == (pool, bytes),
+        _ => false,
+    }
 }
 
-/// The base of the space holding `at`, with the pool made.
+/// The base of the space holding `at`, with the pool known.
 fn space_of(at: u64) -> Option<u64> {
-    (POOL.get().is_some() && SPACES.contains(&at)).then(|| SPACES.start + (at - SPACES.start) / SPACE * SPACE)
+    (pool_range().is_some() && SPACES.contains(&at)).then(|| SPACES.start + (at - SPACES.start) / SPACE * SPACE)
 }
 
 /// Whether `at` is served by the reserved buffers.
@@ -178,75 +191,190 @@ pub(crate) fn placed(start: u64, len: u64) -> Option<(crate::inplace::Placed, u6
         return None;
     }
     let (buffer, gpu) = space(base)?;
-    let heap = POOL.get()?.heap.clone();
+    let heap = any_heap()?;
     STATS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     crate::inplace::counted(true, last - first);
     let bias = first - base;
     Some((crate::inplace::Placed { buffer, heap, gpu: gpu + bias, bias }, first, last - first))
 }
 
+/// One tile mapping, planned outside the queue's lock ([`plan`]) and made
+/// under it ([`apply`]): the reserved buffer, its first tile, how many, the
+/// range's flags, the heap and the heap's first page (none for NULL tiles).
+pub(crate) struct Bind {
+    buffer: ID3D12Resource,
+    tile: u32,
+    n: u32,
+    flags: D3D12_TILE_RANGE_FLAGS,
+    heap: Option<ID3D12Heap>,
+    offset: u32,
+}
+
 /// The title's `CopyPageMappings` ranges at `destination`, as (kind, first
-/// pool page, pages), made tile mappings on `queue`, cut where they cross
-/// from one part's reserved buffer to the next. False if the destination is
-/// not in a space (the caller maps as before).
-pub(crate) fn map(queue: &ID3D12CommandQueue, destination: u64, ranges: &[(u32, u32, u32)]) -> bool {
+/// pool page, pages), as tile mappings, cut where they cross from one part's
+/// reserved buffer to the next and (mode 2) from one pool section to the
+/// next. `None` if the destination is not in a space (the caller maps as
+/// before).
+pub(crate) fn plan(destination: u64, ranges: &[(u32, u32, u32)]) -> Option<Vec<Bind>> {
     use std::sync::atomic::Ordering::Relaxed;
-    // `VICTORY_RODIE_TILEPOOL_NOMAP=1`: the pool a heap, no tile mapped (to
-    // tell whether the tile mappings are what removes the device).
+    // `VICTORY_RODIE_TILEPOOL_NOMAP=1`: no tile mapped (to tell whether the
+    // tile mappings are what removes the device).
     static NOMAP: OnceLock<bool> = OnceLock::new();
     if *NOMAP.get_or_init(|| std::env::var_os("VICTORY_RODIE_TILEPOOL_NOMAP").is_some_and(|v| v == "1")) {
-        return true;
+        return Some(Vec::new());
     }
     if space_of(destination).is_none() {
         STATS[3].fetch_add(1, Relaxed);
-        return false;
+        return None;
     }
-    let Some(pool) = POOL.get() else { return false };
-    let pool_pages = (pool.bytes / PAGE) as u32;
+    let (pool_at, pool_bytes) = pool_range()?;
+    let pool_pages = (pool_bytes / PAGE) as u32;
+    let mut binds = Vec::new();
     let mut at = destination;
     for &(kind, start, count) in ranges {
-        let (flags, mut offset) = match kind {
-            0 if start.checked_add(count).is_some_and(|e| e <= pool_pages) => (D3D12_TILE_RANGE_FLAG_NONE, start),
+        let flags = match kind {
+            0 if start.checked_add(count).is_some_and(|e| e <= pool_pages) => D3D12_TILE_RANGE_FLAG_NONE,
             // One pool page, `count` times.
-            1 if start < pool_pages => (D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE, start),
-            2 => (D3D12_TILE_RANGE_FLAG_NULL, 0),
+            1 if start < pool_pages => D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE,
+            2 => D3D12_TILE_RANGE_FLAG_NULL,
             _ => {
                 at += u64::from(count) * PAGE;
                 continue;
             }
         };
         let mut left = count;
+        let mut page = start;
         while left > 0 {
-            let Some(base) = space_of(at) else { return true };
-            let Some((buffer, _)) = space(base) else { return false };
+            let base = space_of(at)?;
+            let (buffer, _) = space(base)?;
             let tile = ((at - base) / PAGE) as u32;
-            let n = left.min((SPACE / PAGE) as u32 - tile);
-            let coordinate = D3D12_TILED_RESOURCE_COORDINATE { X: tile, Y: 0, Z: 0, Subresource: 0 };
-            let size = D3D12_TILE_REGION_SIZE { NumTiles: n, UseBox: false.into(), Width: n, Height: 1, Depth: 1 };
-            // SAFETY: live objects; one region, one range of `n` tiles.
-            unsafe {
-                queue.UpdateTileMappings(&buffer, 1, Some(&coordinate), Some(&size), &pool.heap, 1, Some(&flags), Some(&offset), Some(&n), D3D12_TILE_MAPPING_FLAG_NONE);
-            }
+            let mut n = left.min((SPACE / PAGE) as u32 - tile);
+            let (heap, offset) = if kind == 2 {
+                (None, 0)
+            } else {
+                // The pool page's heap and page in it; a run goes on while
+                // the pages go on in that heap.
+                let (heap, offset, run) = source_of(pool_at + u64::from(page) * PAGE)?;
+                if kind == 0 {
+                    n = n.min(run.max(1));
+                }
+                (Some(heap), offset)
+            };
+            binds.push(Bind { buffer, tile, n, flags, heap, offset });
             STATS[0].fetch_add(1, Relaxed);
             STATS[if kind == 2 { 2 } else { 1 }].fetch_add(u64::from(n), Relaxed);
             if kind == 0 {
-                offset += n;
+                page += n;
             }
             left -= n;
             at += u64::from(n) * PAGE;
         }
     }
-    true
+    Some(binds)
+}
+
+/// Makes the planned tile mappings on `queue` (the one submissions go to).
+pub(crate) fn apply(queue: &ID3D12CommandQueue, binds: &[Bind]) {
+    for b in binds {
+        let coordinate = D3D12_TILED_RESOURCE_COORDINATE { X: b.tile, Y: 0, Z: 0, Subresource: 0 };
+        let size = D3D12_TILE_REGION_SIZE { NumTiles: b.n, UseBox: false.into(), Width: b.n, Height: 1, Depth: 1 };
+        // SAFETY: live objects; one region, one range of `n` tiles.
+        unsafe {
+            queue.UpdateTileMappings(&b.buffer, 1, Some(&coordinate), Some(&size), b.heap.as_ref(), 1, Some(&b.flags), Some(&b.offset), Some(&b.n), D3D12_TILE_MAPPING_FLAG_NONE);
+        }
+    }
+}
+
+/// The pool's address and bytes: the heap's (mode 1) or the one the title
+/// gave `CopyPageMappings` (mode 2).
+fn pool_range() -> Option<(u64, u64)> {
+    POOL.get().map(|p| (p.at, p.bytes)).or_else(|| POOL2.get().copied())
+}
+
+// Mode 2 (`VICTORY_RODIE_TILEPOOL=2`, on vkd3d-proton, whose Direct3D 12
+// takes tile mappings into heaps opened on the PC's memory): the pool stays
+// xmem's sections, every view the title makes of them as it was; each pool
+// section is opened as a heap through a view of ours, and the tiles show
+// the pool's pages from those heaps.
+
+/// The pool the title gave `CopyPageMappings` first (mode 2).
+static POOL2: OnceLock<(u64, u64)> = OnceLock::new();
+
+/// Where a page of title memory is, from the runtime's books (xmem): its
+/// section's handle, the page's offset in the section, the section's bytes.
+pub type PageSource = fn(usize) -> Option<(usize, u64, u64)>;
+
+static SOURCE: OnceLock<PageSource> = OnceLock::new();
+
+/// The runtime's way to say where a page of title memory is (mode 2).
+pub fn use_page_source(source: PageSource) {
+    let _ = SOURCE.set(source);
+}
+
+/// Sections of the pool opened as heaps: handle, heap.
+static SECTIONS: Mutex<Vec<(usize, ID3D12Heap)>> = Mutex::new(Vec::new());
+
+/// The heap of the section that page `at` of title memory shows, the page's
+/// page in it, and how many pages from it on are in that heap.
+fn source_of(at: u64) -> Option<(ID3D12Heap, u32, u32)> {
+    if let Some(p) = POOL.get() {
+        let page = ((at - p.at) / PAGE) as u32;
+        return Some((p.heap.clone(), page, ((p.bytes / PAGE) as u32).saturating_sub(page)));
+    }
+    let (handle, offset, bytes) = (SOURCE.get()?)(at as usize)?;
+    let page = (offset / PAGE) as u32;
+    let run = ((bytes / PAGE) as u32).saturating_sub(page);
+    let mut sections = SECTIONS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, heap)) = sections.iter().find(|s| s.0 == handle) {
+        return Some((heap.clone(), page, run));
+    }
+    let heap = open_section(handle, bytes, sections.len() + 1)?;
+    sections.push((handle, heap.clone()));
+    Some((heap, page, run))
+}
+
+/// Section `handle` of `bytes` opened as a heap through a view of ours (kept
+/// for the run: the heap holds its pages while it stands).
+fn open_section(handle: usize, bytes: u64, n: usize) -> Option<ID3D12Heap> {
+    use windows_sys::Win32::System::Memory as mem;
+    let host = crate::host::host()?;
+    // SAFETY: a section of the runtime's, whose handle it keeps open.
+    let view = unsafe { mem::MapViewOfFile(handle as _, mem::FILE_MAP_WRITE, 0, 0, bytes as usize) }.Value as usize;
+    if view == 0 {
+        tracing::warn!(handle = format_args!("{handle:#x}"), bytes, error = %std::io::Error::last_os_error(), "rodie tile pool: no view of a pool section");
+        return None;
+    }
+    match crate::inplace::open(&host.device, crate::inplace::From::Part(view, bytes as usize)) {
+        Ok(heap) => {
+            if n <= 4 || n.is_power_of_two() {
+                tracing::info!(handle = format_args!("{handle:#x}"), bytes, view = format_args!("{view:#x}"), n, "rodie tile pool: a pool section opened as a heap through a view of ours");
+            }
+            Some(heap)
+        }
+        Err(e) => {
+            tracing::warn!(handle = format_args!("{handle:#x}"), bytes, error = %e, "rodie tile pool: a pool section not opened as a heap");
+            // SAFETY: our own view, nothing opened on it.
+            unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ }) };
+            None
+        }
+    }
+}
+
+/// The first heap there is, for what in place holds (`Placed::heap`).
+fn any_heap() -> Option<ID3D12Heap> {
+    POOL.get().map(|p| p.heap.clone()).or_else(|| SECTIONS.lock().ok()?.first().map(|s| s.1.clone()))
 }
 
 /// For the frame-rate line.
 pub(crate) fn line() {
-    if POOL.get().is_none() {
+    if pool_range().is_none() {
         return;
     }
     let s = STATS.each_ref().map(|s| s.load(std::sync::atomic::Ordering::Relaxed));
+    let sections = SECTIONS.lock().map(|s| s.len()).unwrap_or(0);
     tracing::info!(
-        "rodie tile pool (VICTORY_RODIE_TILEPOOL=1), since the start: {} tile ranges mapped ({} tiles, {} unmapped), {} page batches not in a space (mapped as before), {} asks of title memory served by a space's reserved buffer",
+        "rodie tile pool (VICTORY_RODIE_TILEPOOL={}), since the start: {} tile ranges mapped ({} tiles, {} unmapped), {} page batches not in a space (mapped as before), {} asks of title memory served by a space's reserved buffer, {sections} pool sections opened as heaps",
+        mode(),
         s[0],
         s[1],
         s[2],

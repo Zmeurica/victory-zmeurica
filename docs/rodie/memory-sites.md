@@ -524,3 +524,16 @@ submitting thread 51-63 ms of it, copies 19-24 ms (31-38 MB); spikes of 400-500 
 still made in play: the warm's are not taken). No baseline yet of Windows' own Direct3D 12 on the
 Series X profile to compare with; and the tile-pool port, what vkd3d-proton is for, not built on
 it yet.
+
+## The tile-pool port, mode 2 (`VICTORY_RODIE_TILEPOOL=2`; on vkd3d-proton; 2 December)
+
+What the port was first meant to be, now that vkd3d-proton takes it: the pool stays xmem's
+sections, every view the title makes of them (the pool, its second view at 0x100000000) as it
+was; each section of the pool is opened as a heap through a view of ours (`open_section`, at
+the first tile mapping that needs it); `CopyPageMappings` becomes tile mappings of the 4 GiB
+reserved buffers onto those heaps, a run of pool pages cut where it crosses from one section to
+the next. Where each pool page is comes from xmem's books (`xmem::tile_source`, given the GPU
+side as `tilepool::use_page_source`), asked before the queue's lock is taken (`plan`), the
+mappings made under it (`apply`). Title memory in the spaces is then the reserved buffers'
+(64 MiB shadows), read and written by the card where the title's CPU writes it. Mode 1 (the
+pool one heap of ours) stays, shelved.

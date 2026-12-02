@@ -1712,6 +1712,15 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     alias(to, from, len)
 }
 
+/// Where the page of title memory at `at` is (`victory_gpu::tilepool`,
+/// mode 2): its section's handle, the page's offset in the section, the
+/// section's bytes; `None` if no view in the books shows it.
+pub fn tile_source(at: usize) -> Option<(usize, u64, u64)> {
+    let physical = physical();
+    let slice = physical.slice_at(at)?;
+    Some((slice.section.handle as usize, (slice.index * PAGE) as u64, (slice.section.pages * PAGE) as u64))
+}
+
 /// [`map_alias`], not counted as a call of its own.
 fn alias(to: u64, from: u64, len: u64) -> bool {
     alias_as(to, from, len, alias_runs(), soft_views() & SOFT_COPIES != 0)
