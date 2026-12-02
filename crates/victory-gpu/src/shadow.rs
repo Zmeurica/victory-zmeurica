@@ -110,6 +110,10 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// Taken out of [`BUFFERS`] (its title buffer released, or the memory in
+    /// place let go): what threads remember of it is no answer any more
+    /// ([`found_per_copy`]).
+    out_of_map: std::sync::atomic::AtomicBool,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -3888,6 +3892,7 @@ impl Shadow {
             wc: AtomicU8::new(0),
             mapped: false,
             place: None,
+            out_of_map: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -5869,11 +5874,23 @@ fn found_on_gone() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_FOUND_ON_GONE").is_none_or(|v| v != "0"))
 }
 
-/// An answer threads may remember is no more ([`found_on_gone`]).
+/// An answer threads may remember is no more ([`found_on_gone`]). With
+/// [`found_per_copy`] the copy itself says so, and the others' answers stay.
 fn answers_gone() {
-    if found_on_gone() {
+    if found_on_gone() && !found_per_copy() {
         BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
     }
+}
+
+/// `VICTORY_FOUND_PER_COPY` (on unless `0`; with [`found_on_gone`]): a copy
+/// taken out of [`BUFFERS`] is marked (`Shadow::out_of_map`), and only what
+/// threads remember of it is forgotten. A title buffer released (the
+/// title's per-frame buffers, ~1,000 a second) made every thread forget
+/// every answer: `shadow::lookup` was still 8.8 % of the list threads' time
+/// (profile of the porch, 2 December), its map walked again and again.
+fn found_per_copy() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| found_on_gone() && std::env::var_os("VICTORY_FOUND_PER_COPY").is_none_or(|v| v != "0"))
 }
 
 /// How often [`BUFFERS`] was taken to be changed.
@@ -5915,7 +5932,7 @@ fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
     // Whoever takes the map to let a copy go that nobody holds finds it held
     // now, or had counted before: then it is not handed out.
     std::sync::atomic::fence(Ordering::SeqCst);
-    (BUFFERS_CHANGED.load(Ordering::SeqCst) == changed).then_some(shadow)
+    (BUFFERS_CHANGED.load(Ordering::SeqCst) == changed && !shadow.out_of_map.load(Ordering::SeqCst)).then_some(shadow)
 }
 
 /// Remembers an answer given while `changed` was the count.
@@ -5935,19 +5952,26 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
-    buffers().insert(
+    let old = buffers().insert(
         (start, resource),
         Entry {
             end: start + len,
             shadow: None,
         },
     );
+    // (A copy the new entry puts aside is out of the map as well.)
+    if let Some(Entry { shadow: Some(shadow), .. }) = old {
+        shadow.out_of_map.store(true, Ordering::SeqCst);
+    }
 }
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
     let mut map = buffers();
-    if map.remove(&(start, resource)).is_some() {
+    if let Some(entry) = map.remove(&(start, resource)) {
+        if let Some(shadow) = &entry.shadow {
+            shadow.out_of_map.store(true, Ordering::SeqCst);
+        }
         answers_gone();
     }
 }
@@ -5985,7 +6009,10 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
         let mut map = buffers();
         for (_, entry) in map.range_mut(..(end, 0)).rev().take(256) {
             if entry.end > at && entry.shadow.as_ref().is_some_and(|s| s.place.is_some() && !crate::tilepool::covers(s.start)) {
-                gone.extend(entry.shadow.take());
+                if let Some(shadow) = entry.shadow.take() {
+                    shadow.out_of_map.store(true, Ordering::SeqCst);
+                    gone.push(shadow);
+                }
             }
         }
         if !gone.is_empty() {

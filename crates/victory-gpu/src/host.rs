@@ -9869,8 +9869,9 @@ static SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::A
 static SEND_SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
 
 /// Since the last frame-rate line: flushes of refreshes, their refreshes,
-/// those known to copy nothing, and those done on several threads.
-static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// those known to copy nothing, those done on several threads, and the
+/// flushes done on the submitting thread alone ([`refresh_here`]).
+static FLUSHES: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// Since the last frame-rate line, nanoseconds of the submitting thread
 /// around its submissions ([`Host::send_late`]): after one is sent, its
@@ -9940,7 +9941,7 @@ impl Split {
 /// and its time after each sending.
 fn submit_split_line(frames: f64) {
     let ms: [f64; 16] = std::array::from_fn(|i| SPLIT[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
-    let f: [f64; 4] = std::array::from_fn(|i| FLUSHES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let f: [f64; 5] = std::array::from_fn(|i| FLUSHES[i].swap(0, Ordering::Relaxed) as f64 / frames);
     let after = AFTER_SEND.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
     let all: f64 = [0, 1, 2, 3, 4, 5, 11, 12, 13, 14, 15].iter().map(|&i| ms[i]).sum();
     if all + after <= 0.0 {
@@ -9949,7 +9950,8 @@ fn submit_split_line(frames: f64) {
     tracing::info!(
         "preparing per frame, the submitting thread: {all:.1} ms in its submissions: {:.1} asking the write watch ({:.1} of them \
          finding what to ask), {:.1} putting the title's bytes under flights' writes, {:.1} in the lists' steps (refreshes {:.1} \
-         in {:.0} flushes of {:.0}, {:.0} of them known to copy nothing, {:.0} on several threads, {:.1} one at a time in {:.0} \
+         in {:.0} flushes of {:.0} ({:.0} flushes here alone), {:.0} of them known to copy nothing, {:.0} on several threads, \
+         {:.1} one at a time in {:.0} \
          before shader writes; copies and fills {:.1}, the refreshes before copies among them), {:.1} snapshots, {:.1} for copies \
          in the card's memory, {:.1} sending the lists (VICTORY_LIGHT_REFRESH is {}); ahead of these {:.1} waiting for the \
          submission lock, {:.1} planning steps done on the card, {:.1} waiting for flights, {:.1} the heaps' records and what is \
@@ -9962,6 +9964,7 @@ fn submit_split_line(frames: f64) {
         ms[6],
         f[0],
         f[1],
+        f[4],
         f[2],
         f[3],
         ms[9],
@@ -10075,6 +10078,25 @@ fn wide_refresh() -> bool {
         )
     })
 }
+
+/// Whether a flush of refreshes is done on the submitting thread unless what
+/// it copies is large (`VICTORY_REFRESH_HERE=0`: spread over the kept threads
+/// as before): those known to copy nothing are told so here, all of them, and
+/// the others are brought up to date here while they hold at most
+/// [`HERE_BYTES`].
+///
+/// Why: on the porch (profile of 2 December, `docs/zmeurica-notes.md`) the
+/// refreshes took 16.5 ms a frame of the submitting thread for some 6.5 ms of
+/// work on all threads: 34 flushes a frame, each woke the kept threads and
+/// waited for the last of them, on a processor every core of which was busy,
+/// while the kept threads stood idle 94.7 % of the time.
+fn refresh_here() -> bool {
+    crate::toggled!("VICTORY_REFRESH_HERE")
+}
+
+/// The bytes of refreshes that may copy something above which a flush still
+/// goes to the kept threads ([`refresh_here`]).
+const HERE_BYTES: usize = 4 << 20;
 
 fn wide_refresh_enabled(setting: Option<&str>, logical_cpus: Option<usize>) -> bool {
     match setting {
@@ -10555,23 +10577,36 @@ impl Batch {
         // many: then beside the others.
         const FEW: usize = 256;
         let mut spans = spans;
-        let many = spans.len() > FEW;
+        let here = refresh_here();
+        let many = spans.len() > FEW && !here;
         if !many {
-            let skipped = filter_few_nothing_new(&mut spans);
+            let skipped = filter_nothing_new(&mut spans);
             if skipped > 0 {
                 FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
             }
         }
+        // Small enough to be done here ([`refresh_here`]).
+        let inline = here && due.len() <= 1 && spans.iter().map(|r| r.2 - r.1).sum::<usize>() <= HERE_BYTES;
         let ahead = spans.len() > 1 && !crate::watch::asking_kept();
         if ahead {
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
             crate::watch::ask_ahead(&ranges);
         }
-        FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
+        if !inline {
+            FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
+        }
         // (The textures one to a thread; large copy flushes in chunks of at
         // least 64 to amortize one journal read lock per sub-chunk, small
         // dirty flushes as `VICTORY_WIDE_CHUNK` says.)
-        if many {
+        if inline {
+            FLUSHES[4].fetch_add(1, Ordering::Relaxed);
+            for staging in due {
+                staging.refresh();
+            }
+            for (shadow, from, to) in &spans {
+                Self::update(shadow, *from, *to);
+            }
+        } else if many {
             let chunk = crate::shadow::wide_chunk().max(64);
             let due_len = due.len();
             crate::shadow::wide_chunks(spans.len() + due_len, due_len, chunk, move |from, to| {
@@ -10711,14 +10746,20 @@ impl Batch {
         // once a frame: on the threads, below.)
         const FEW: usize = 256;
         let light = crate::watch::light();
-        let many = self.refreshes.len() > FEW;
+        let here = light && refresh_here();
+        let many = self.refreshes.len() > FEW && !here;
         if light && !many {
             let started = std::time::Instant::now();
-            let skipped = filter_few_nothing_new(&mut self.refreshes);
+            let skipped = filter_nothing_new(&mut self.refreshes);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             if skipped > 0 {
                 FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
             }
+        }
+        // Small enough to be done here ([`refresh_here`]).
+        let inline = here && self.refreshes.iter().map(|r| r.2 - r.1).sum::<usize>() <= HERE_BYTES;
+        if inline {
+            FLUSHES[4].fetch_add(1, Ordering::Relaxed);
         }
         // One write-watch asking for the copies that lie close together,
         // not one per copy.
@@ -10734,7 +10775,7 @@ impl Batch {
             crate::watch::ask_ahead(&ranges);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
-        if wide_refresh() && self.refreshes.len() >= 4 {
+        if wide_refresh() && self.refreshes.len() >= 4 && !inline {
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.
             // The time counted is the time it took, not the threads' sum.
@@ -10789,6 +10830,28 @@ impl Batch {
             crate::watch::ask_ahead_done();
         }
     }
+}
+
+/// [`filter_few_nothing_new`] for any number of refreshes, 256 at a time,
+/// on this thread.
+fn filter_nothing_new(items: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>) -> u64 {
+    const MAX_FEW: usize = 256;
+    if items.len() <= MAX_FEW {
+        return filter_few_nothing_new(items);
+    }
+    let all = std::mem::take(items);
+    let mut skipped = 0;
+    let mut part = Vec::with_capacity(MAX_FEW);
+    let mut rest = all.into_iter();
+    loop {
+        part.extend(rest.by_ref().take(MAX_FEW));
+        if part.is_empty() {
+            break;
+        }
+        skipped += filter_few_nothing_new(&mut part);
+        items.append(&mut part);
+    }
+    skipped
 }
 
 /// Filters out refreshes in `items` (at most 256) known to be unchanged,
